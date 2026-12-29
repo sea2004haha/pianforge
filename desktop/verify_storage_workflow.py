@@ -1,4 +1,4 @@
-"""Installed v0.3.2 workflow: real synthetic silent videos, never production data."""
+"""Installed v0.3.3 workflow: real synthetic silent videos, never production data."""
 from __future__ import annotations
 import argparse, hashlib, json, os, re, secrets, socket, subprocess, time, uuid
 from pathlib import Path
@@ -124,7 +124,7 @@ def main(root: Path):
         assert health["ok"], health
         storage="/api/workshop/storage"
         initial=call(storage)
-        assert health["version"]=="0.3.2", health
+        assert health["version"]=="0.3.3", health
         assert Path(initial["template_dir"])==old_assets and not initial["output_dir"]
         assert assert_rejected(storage,auth=False)==403
         proof["partial_checks"].append("new API available; unauthenticated 403; defaults correct")

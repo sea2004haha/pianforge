@@ -160,3 +160,114 @@ def test_pip_install_protects_global_interpreter(monkeypatch):
     monkeypatch.setattr(penv.sys,"base_prefix","same")
     monkeypatch.setattr(penv.subprocess,"Popen", lambda *a,**k: pytest.fail("global pip was called"))
     assert not penv.run_pip_install(["numpy"])
+
+@pytest.fixture
+def isolated_discovery(monkeypatch,tmp_path):
+    home=tmp_path/"home"
+    home.mkdir()
+    monkeypatch.setattr(Path,"home",classmethod(lambda cls: home))
+    for var in ("PIANFORGE_INSTALL_ROOT","PIANFORGE_BIREFNET_PATH","PIANFORGE_BGM_PATH",
+                "PIANFORGE_OCR_DET_DIR","PIANFORGE_OCR_REC_DIR","PIANFORGE_ASR_MODEL",
+                "PIANFORGE_FFMPEG","PIANFORGE_FFPROBE","PIANFORGE_PRIVATE_U2NET_HOME"):
+        monkeypatch.delenv(var,raising=False)
+    target=tmp_path/"\u5de5\u5177"/"PianForge"
+    monkeypatch.setenv("PIANFORGE_INSTALL_ROOT",str(target))
+    for var,path in (("PIANFORGE_MODELS",target/"models"),("PIANFORGE_TOOLS",target/"tools"),
+                     ("HF_HOME",target/"cache/huggingface"),("HUGGINGFACE_HUB_CACHE",target/"cache/huggingface/hub"),
+                     ("PADDLE_PDX_CACHE_HOME",target/"cache/paddle"),("U2NET_HOME",target/"cache/u2net")):
+        monkeypatch.setenv(var,str(path))
+    monkeypatch.setattr(penv,"resolve_tool",lambda *a:None)
+    monkeypatch.setattr(penv,"run_tool_version",lambda *a:(False,"unavailable"))
+    monkeypatch.setattr(penv,"_find_spec",lambda *a:None)
+    monkeypatch.setattr(penv,"_installed_version",lambda *a:None)
+    _model(monkeypatch,"birefnet",b"pinned")
+    return target
+
+
+def _installed_root(root):
+    (root/"app").mkdir(parents=True)
+    (root/".pianforge-install").write_text("PianForge.Desktop.Install.v1",encoding="utf8")
+    for name in ("server.py","requirements.txt","install-manifest.txt"):
+        (root/"app"/name).touch()
+    (root/"models").mkdir()
+    model=root/"models"/penv.MODELS["birefnet"]["filename"]
+    model.write_bytes(b"pinned")
+    return model
+
+
+def test_discovery_accepts_same_chinese_install_and_private_model(isolated_discovery):
+    target=isolated_discovery
+    model=_installed_root(target)
+    result=dp.discover_existing(target,"core")
+    assert "birefnet" not in result["missing"]["models"]
+    assert "PIANFORGE_BIREFNET_PATH" not in result["environment"]
+    assert model.read_bytes()==b"pinned"
+
+
+@pytest.mark.parametrize("kind",["missing","unrelated","parent","wrong-marker"])
+def test_invalid_optional_source_is_nonfatal_and_retains_private_model(isolated_discovery,kind):
+    target=isolated_discovery
+    _installed_root(target)
+    source=target.parent if kind=="parent" else target.parent/kind
+    if kind=="unrelated":
+        (source/"models").mkdir(parents=True)
+    if kind=="wrong-marker":
+        _installed_root(source)
+        (source/".pianforge-install").write_text("other product")
+    result=dp.discover_existing(source,"core")
+    assert "birefnet" not in result["missing"]["models"]
+    assert "PIANFORGE_BIREFNET_PATH" not in result["environment"]
+
+
+def test_alternate_owned_install_reuses_known_verified_models(isolated_discovery):
+    source=isolated_discovery.parent/"\u65e7\u7248"
+    model=_installed_root(source)
+    result=dp.discover_existing(source,"core")
+    assert result["environment"]["PIANFORGE_BIREFNET_PATH"]==str(model)
+    assert model.read_bytes()==b"pinned"
+    assert not isolated_discovery.exists()
+
+
+def test_alternate_install_full_known_cache_paths(isolated_discovery,monkeypatch):
+    source=isolated_discovery.parent/"older"
+    _installed_root(source)
+    det=_make_ocr(source/"models"/"ocr-bundled",dp.OCR_MODEL_NAMES[0])
+    rec=_make_ocr(source/"cache"/"paddle"/"official_models",dp.OCR_MODEL_NAMES[1])
+    for d in (det,rec):
+        release=dict(dp.ocr_resources.RELEASES[d.name])
+        release["files"]={p.name:(p.stat().st_size,hashlib.sha256(p.read_bytes()).hexdigest())
+                          for p in d.iterdir() if p.is_file()}
+        monkeypatch.setitem(dp.ocr_resources.RELEASES,d.name,release)
+    whisper=source/"cache/huggingface/hub/models--Systran--faster-whisper-small/snapshots/abcdef"
+    whisper.mkdir(parents=True)
+    (whisper/"model.bin").write_bytes(b"x"*(10*2**20+1))
+    (whisper/"config.json").write_text("{}")
+    (whisper/"tokenizer.json").write_text("{}")
+    (whisper/"vocabulary.txt").write_text("vocab")
+    u2net=source/"cache/u2net"
+    for name in dp.U2NET_DIGESTS:
+        f=u2net/"models"/name/(name+".onnx")
+        f.parent.mkdir(parents=True)
+        data=name.encode()
+        f.write_bytes(data)
+        monkeypatch.setitem(dp.U2NET_DIGESTS,name,hashlib.md5(data,usedforsecurity=False).hexdigest())
+    report=dp.discover_existing(source,"full")
+    env=report["environment"]
+    assert env["PIANFORGE_OCR_DET_DIR"]==str(det)
+    assert env["PIANFORGE_OCR_REC_DIR"]==str(rec)
+    assert env["PIANFORGE_ASR_MODEL"]==str(whisper)
+    assert env["U2NET_HOME"]==str(u2net)
+    assert not isolated_discovery.exists()
+
+
+def test_valid_development_ancestor_is_not_ignored(isolated_discovery):
+    source=isolated_discovery.parent
+    (source/"engine").mkdir(parents=True)
+    (source/"server.py").touch()
+    (source/"requirements.txt").touch()
+    (source/"models").mkdir()
+    model=source/"models"/penv.MODELS["birefnet"]["filename"]
+    model.write_bytes(b"pinned")
+    result=dp.discover_existing(source,"core")
+    assert result["environment"]["PIANFORGE_BIREFNET_PATH"]==str(model)
+    assert not isolated_discovery.exists()

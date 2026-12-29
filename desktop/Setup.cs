@@ -20,7 +20,7 @@ using Microsoft.Win32;
 internal static class SetupCore {
     internal const string ProductId = "PianForge.Desktop.Install.v1";
     internal const string MarkerFile = ".pianforge-install";
-    internal const string ReleaseVersion = "0.3.2";
+    internal const string ReleaseVersion = "0.3.3";
     internal const string PythonUrl = "https://www.python.org/ftp/python/3.13.12/python-3.13.12-amd64.exe";
     internal const string PythonSha = "96159fcb523ae404b707186a75b4104ee23851e476a5e838e14584cf1e03f981";
     internal const string WebViewUrl = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
@@ -222,15 +222,30 @@ internal static class SetupCore {
         string temp=path+".new-"+Guid.NewGuid().ToString("N"); File.WriteAllText(temp,text,Utf8);
         if(File.Exists(path))File.Replace(temp,path,null);else File.Move(temp,path);
     }
+    internal static string UniqueOwnedInstall(IEnumerable<string> candidates,out bool multiple) {
+        var verified=new List<string>();
+        if(candidates!=null)foreach(string candidate in candidates)try {
+            string p=LocalAbsolutePath(candidate).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
+            CheckNoReparseAncestors(p);
+            if(OwnedSourceRoot(p)&&!verified.Contains(p,StringComparer.OrdinalIgnoreCase))verified.Add(p);
+        }catch{}
+        multiple=verified.Count>1;
+        return verified.Count==1?verified[0]:null;
+    }
     internal static string DefaultTarget() {
         string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string existing=Path.Combine(local,"PianForge");
-        if(IsOwned(existing))return existing;
+        var candidates=new List<string>{existing};
         try {
-            foreach(var key in Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall").GetSubKeyNames().Where(k=>k.StartsWith("PianForge.Desktop.",StringComparison.Ordinal)))using(var k=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\"+key)) {
-                string p=k.GetValue("InstallLocation","") as string;if(!String.IsNullOrEmpty(p)&&IsOwned(p))return p;
+            using(var root=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall")){
+                if(root!=null)foreach(var key in root.GetSubKeyNames().Where(k=>k.StartsWith("PianForge.Desktop.",StringComparison.Ordinal)))using(var record=root.OpenSubKey(key)) {
+                    if(record!=null){var path=record.GetValue("InstallLocation","") as string;if(!String.IsNullOrWhiteSpace(path))candidates.Add(path);}
+                }
             }
-        } catch {}
+        }catch{}
+        bool multiple;string prior=UniqueOwnedInstall(candidates,out multiple);
+        if(prior!=null)return prior;
+        if(multiple)return null; // Multiple verified installs require an explicit choice, never guess.
         try {
             var drives=DriveInfo.GetDrives().Where(d=>d.IsReady&&d.DriveType==DriveType.Fixed).OrderByDescending(d=>d.AvailableFreeSpace).ToList();
             var localDrive=new DriveInfo(Path.GetPathRoot(local));
@@ -312,20 +327,78 @@ internal static class SetupCore {
             psi.EnvironmentVariables[item.Key]=LocalAbsolutePath(item.Value);
         }
     }
-    static string SourceRoot(string requested) {
-        if(!String.IsNullOrWhiteSpace(requested)){
-            string p=LocalAbsolutePath(requested);
-            if(!Directory.Exists(p))throw new InvalidOperationException("已有片炉工程路径不存在，请重新选择。");
-            return p;
+    static bool SameOrChildPath(string path,string root) {
+        if(String.IsNullOrEmpty(root))return false;
+        string p=Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
+        string r=Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
+        return String.Equals(p,r,StringComparison.OrdinalIgnoreCase)||p.StartsWith(r+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase);
+    }
+    static bool OwnedSourceRoot(string path) {
+        if(!IsOwned(path))return false;
+        foreach(string f in new[]{"app/server.py","app/requirements.txt","app/install-manifest.txt"}){
+            string full=UnderRoot(path,f);if(!File.Exists(full))return false;
         }
-        string exeDir=Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-        if(String.Equals(Path.GetFileName(exeDir),"dist",StringComparison.OrdinalIgnoreCase)) {
-            string p=Path.GetDirectoryName(exeDir);
-            if(File.Exists(Path.Combine(p,"server.py")) && File.Exists(Path.Combine(p,"requirements.txt")) && Directory.Exists(Path.Combine(p,"engine")))return p;
+        return true;
+    }
+    static bool DevSourceRoot(string path) {
+        return File.Exists(UnderRoot(path,"server.py"))&&File.Exists(UnderRoot(path,"requirements.txt"))&&Directory.Exists(UnderRoot(path,"engine"));
+    }
+    static string ClassifySourceRoot(string target,string candidate,Action<string> log,bool explicitChoice) {
+        if(String.IsNullOrWhiteSpace(candidate))return null;
+        try {
+            string p=LocalAbsolutePath(candidate).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
+            if(p.Length<3)throw new InvalidDataException("不使用整个盘符作为旧工程来源。");
+            if(SameOrChildPath(p,target)) {
+                if(explicitChoice)log("选择的已有工程就是本次安装目录或其子目录；已自动复用本次安装，不需要另填。");
+                return null;
+            }
+            if(!Directory.Exists(p)) {
+                if(explicitChoice)log("可选的已有工程目录不存在；已忽略，继续自动检测本机组件。");
+                return null;
+            }
+            CheckNoReparseAncestors(p);
+            if(String.Equals(Path.GetFileName(p),"app",StringComparison.OrdinalIgnoreCase)){
+                string parent=Path.GetDirectoryName(p);
+                if(parent!=null&&OwnedSourceRoot(parent))p=parent;
+            }
+            if(SameOrChildPath(p,target)){
+                if(explicitChoice)log("选择的是本次安装自己的应用目录；已自动复用，无需额外来源。");
+                return null;
+            }
+            // Only exact known roots are inspected. A genuine development root may be an ancestor of a test install.
+            if(OwnedSourceRoot(p)){
+                if(!String.IsNullOrWhiteSpace(target)&&SameOrChildPath(target,p)){
+                    if(explicitChoice)log("所选旧安装是本次安装的上级目录；已忽略，不混用嵌套安装数据。");
+                    return null;
+                }
+                if(explicitChoice)log("识别到另一个片炉旧安装，按已知组件位置复用。");
+                return p;
+            }
+            if(DevSourceRoot(p)){
+                if(explicitChoice)log("识别到有效的片炉开发工程，按已知组件位置复用。");
+                return p;
+            }
+            if(explicitChoice)log("可选目录不是有效的片炉工程或旧安装；已忽略，不扫描无关目录，继续自动检测。");
+        }catch(Exception) {
+            if(explicitChoice)log("可选的已有工程路径不可访问或无效；已忽略，继续自动检测，不影响安装。");
         }
         return null;
     }
-    internal static string AutoSourceRoot() {return SourceRoot(null);}
+    internal static string SelectSourceRoot(string target,string requested,string installerPath,Action<string> log) {
+        string found=ClassifySourceRoot(target,requested,log,true);
+        if(found!=null)return found;
+        if(String.IsNullOrWhiteSpace(installerPath))return null;
+        try {
+            string exeDir=Path.GetDirectoryName(Path.GetFullPath(installerPath));
+            if(String.Equals(Path.GetFileName(exeDir),"dist",StringComparison.OrdinalIgnoreCase)){
+                // Installer shipped in a development checkout: only this exact parent is considered.
+                string parent=Path.GetDirectoryName(exeDir);
+                return ClassifySourceRoot(target,parent,log,false);
+            }
+        }catch{}
+        return null;
+    }
+    internal static string AutoSourceRoot() {return SelectSourceRoot(null,null,Assembly.GetExecutingAssembly().Location,s=>{});}
     static ReuseConfig DiscoverReuse(string target,string python,string source,Action<string> log) {
         string config=UnderRoot(target,"runtime/reuse.json");
         var previous=new Dictionary<string,string>(StringComparer.Ordinal);
@@ -337,13 +410,19 @@ internal static class SetupCore {
         if(File.Exists(config))try{
             foreach(var item in ParseReuseConfig(File.ReadAllText(config,Utf8)).Environment)previous[item.Key]=item.Value;
         }catch(Exception ex){log("此前复用目录已变更，将重新检测："+ex.Message);}
-        string root=SourceRoot(source);
+        string root=SelectSourceRoot(target,source,Assembly.GetExecutingAssembly().Location,log);
         if(root!=null)log("将检查已有片炉目录及本机缓存："+root);
-        else log("自动检查已安装组件及本机常用模型缓存；若有其他旧工程，可选择已有工程目录后重试。");
+        else log("自动检查当前安装、本机已有组件及常用模型缓存；不需要填写其他工程目录。");
         string temp=UnderRoot(target,"runtime/reuse-discovery-"+Guid.NewGuid().ToString("N")+".json");
         string prepare=UnderRoot(target,"app/scripts/desktop_prepare.py");
         string args="-u "+Q(prepare)+" --discover-existing --reuse-config "+Q(temp)+(root==null?"":" --source-root "+Q(root));
         int code=Run(python,args,UnderRoot(target,"app"),target,log,300000,previous);
+        if((code!=0||!File.Exists(temp))&&root!=null){
+            log("附加来源检测未完成；忽略可选来源并继续本机自动检测。");
+            temp=UnderRoot(target,"runtime/reuse-discovery-"+Guid.NewGuid().ToString("N")+".json");
+            args="-u "+Q(prepare)+" --discover-existing --reuse-config "+Q(temp);
+            code=Run(python,args,UnderRoot(target,"app"),target,log,300000,previous);
+        }
         if(code!=0 || !File.Exists(temp))throw new InvalidOperationException("本机运行组件发现未完成（"+code+"），请检查日志后重试。");
         ReuseConfig cfg=ParseReuseConfig(File.ReadAllText(temp,Utf8));
         var clean=new Dictionary<string,object>{{"environment",cfg.Environment},{"estimated_additional_bytes",cfg.EstimatedBytes},{"details",cfg.Details}};
@@ -353,27 +432,90 @@ internal static class SetupCore {
         return cfg;
     }
     static string AppManifestPath(string target) {return Path.Combine(target,"app","install-manifest.txt");}
+    static Dictionary<string,string> PayloadFileHashes() {
+        // Validate entire main+OCR payload before using the embedded file hashes, never trust a previous disk manifest.
+        List<string> verified=VerifyPayload();
+        var hashes=new Dictionary<string,string>(StringComparer.Ordinal);
+        using(var stream=Payload())using(var zip=new ZipArchive(stream,ZipArchiveMode.Read)){
+            foreach(var entry in zip.Entries){
+                string name=ValidateEntry(entry.FullName);
+                using(var content=entry.Open())hashes.Add(name,StreamSha(content));
+            }
+        }
+        if(hashes.Count!=verified.Count)throw new InvalidDataException("安装包哈希清单与已验证资源不一致。");
+        return hashes;
+    }
+    internal static bool InstalledPayloadMatches(string target,IDictionary<string,string> expected) {
+        try{
+            if(expected==null||expected.Count==0)return false;
+            string app=UnderRoot(target,"app"), manifest=UnderRoot(target,"app/install-manifest.txt");
+            if(!Directory.Exists(app)||!File.Exists(manifest)||new FileInfo(manifest).Length>2*1024*1024)return false;
+            var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach(string line in File.ReadAllLines(manifest,Utf8)) {
+                int sep=line.IndexOf('\t');
+                if(sep!=64)return false;
+                string name=ValidateEntry(line.Substring(sep+1)), sha;
+                if(!seen.Add(name)||!expected.TryGetValue(name,out sha)||!String.Equals(line.Substring(0,sep),sha,StringComparison.OrdinalIgnoreCase))return false;
+            }
+            if(seen.Count!=expected.Count)return false;
+            foreach(var row in expected) {
+                string path=UnderRoot(target,ValidateEntry(row.Key));
+                if(!File.Exists(path)||!String.Equals(Hash(path),row.Value,StringComparison.OrdinalIgnoreCase))return false;
+            }
+            // Extra custom files/directories or links make the app non-exact; preserve it as an upgrade backup instead.
+            var expectedFiles=new HashSet<string>(expected.Keys,StringComparer.OrdinalIgnoreCase);
+            expectedFiles.Add("app/install-manifest.txt");
+            var expectedDirs=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach(string file in expectedFiles){
+                string prefix=file;
+                while(prefix.IndexOf('/')>=0){prefix=prefix.Substring(0,prefix.LastIndexOf('/'));expectedDirs.Add(prefix);}
+            }
+            var stack=new Stack<string>();stack.Push(app);
+            string root=Path.GetFullPath(target).TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar;
+            int count=0;
+            while(stack.Count>0){
+                string directory=stack.Pop();
+                foreach(string entry in Directory.EnumerateFileSystemEntries(directory)){
+                    if(++count>8192||HasReparsePoint(entry))return false;
+                    string full=Path.GetFullPath(entry);
+                    if(!full.StartsWith(root,StringComparison.OrdinalIgnoreCase))return false;
+                    string relative=full.Substring(root.Length).Replace('\\','/');
+                    if(Directory.Exists(entry)){if(!expectedDirs.Contains(relative))return false;stack.Push(entry);}
+                    else if(!expectedFiles.Contains(relative))return false;
+                }
+            }
+            return true;
+        }catch(Exception){return false;}
+    }
     internal static void ExtractPayload(string target,Action<string> log) {
         ValidateTargetForInstall(target);Directory.CreateDirectory(target);
-        string marker=Path.Combine(target,MarkerFile);
+        string marker=UnderRoot(target,MarkerFile);
         if(!File.Exists(marker))File.WriteAllText(marker,ProductId,Utf8);
-        List<string> entries=VerifyPayload();
+        var expected=PayloadFileHashes();
+        if(InstalledPayloadMatches(target,expected)) {
+            log("程序文件和安装清单与本安装包逐件SHA-256完全一致；仅修复运行组件，跳过程序释放，不新增旧版备份。");
+            return;
+        }
         string stage=UnderRoot(target,".installer-stage-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(stage);
         var manifest=new List<string>();
         using(var stream=Payload())using(var z=new ZipArchive(stream,ZipArchiveMode.Read)) {
             foreach(var e in z.Entries) {
-                string p=UnderRoot(stage,ValidateEntry(e.FullName));
+                string name=ValidateEntry(e.FullName);
+                string p=UnderRoot(stage,name);
                 Directory.CreateDirectory(Path.GetDirectoryName(p));
-                using(Stream src=e.Open())using(Stream dst=File.Create(p))src.CopyTo(dst);
-                manifest.Add(Hash(p)+"\t"+e.FullName);
+                using(Stream src=e.Open())using(Stream dst=new FileStream(p,FileMode.CreateNew,FileAccess.Write,FileShare.None))src.CopyTo(dst);
+                string sha=Hash(p);
+                if(sha!=expected[name])throw new InvalidDataException("程序文件释放后SHA校验失败："+name);
+                manifest.Add(sha+"\t"+name);
             }
         }
         File.WriteAllLines(Path.Combine(stage,"app","install-manifest.txt"),manifest,Utf8);
         string newApp=UnderRoot(stage,"app"), oldApp=UnderRoot(target,"app"), backup=null;
         if(Directory.Exists(oldApp)) {
-            // Retry/upgrade preserves all old app files (and any custom edits) as an explicit rollback.
-            if(!File.Exists(AppManifestPath(target)))throw new InvalidOperationException("原 app 目录缺少安装清单，不覆盖；请选择其他空目录。");
+            // Owned install: an older or locally modified app is retained intact as a rollback, even if its manifest is damaged.
+            if(!IsOwned(target))throw new InvalidOperationException("这不是已拥有的片炉安装，未修改原程序。");
+            if(!File.Exists(AppManifestPath(target)))log("原 app 缺少安装清单，先保留整个旧程序目录再修复。");
             backup=UnderRoot(target,"app.previous-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N").Substring(0,6));
             Directory.Move(oldApp,backup);
         }
@@ -623,7 +765,7 @@ internal static class SetupCore {
             var psi=new ProcessStartInfo();SetEnvironment(psi,target); // creates selected-dir caches
             if(!test) {
                 string localSetup=UnderRoot(target,"PianForge-Setup.exe"), self=Assembly.GetExecutingAssembly().Location;
-                if(!String.Equals(Path.GetFullPath(self),localSetup,StringComparison.OrdinalIgnoreCase)){
+                if(!String.Equals(Path.GetFullPath(self),localSetup,StringComparison.OrdinalIgnoreCase)&&(!File.Exists(localSetup)||Hash(self)!=Hash(localSetup))){
                     string tmp=localSetup+".new-"+Guid.NewGuid().ToString("N");File.Copy(self,tmp);
                     if(File.Exists(localSetup))File.Replace(tmp,localSetup,null);else File.Move(tmp,localSetup);
                 }
@@ -729,10 +871,10 @@ internal static class SetupCore {
 }
 
 internal sealed class SetupWindow : Form {
-    readonly TextBox pathBox=new TextBox(),sourceBox=new TextBox(),logBox=new TextBox();
-    readonly Button browse=new Button(),sourceBrowse=new Button(),install=new Button(),open=new Button(),close=new Button(),copyLog=new Button(),openLog=new Button();
-    readonly Label status=new Label(),nextAction=new Label();readonly ProgressBar progress=new ProgressBar();
-    bool running; string target; readonly object logGate=new object();
+    readonly TextBox pathBox=new TextBox(),logBox=new TextBox();
+    readonly Button browse=new Button(),sourceBrowse=new Button(),clearSource=new Button(),install=new Button(),open=new Button(),close=new Button(),copyLog=new Button(),openLog=new Button();
+    readonly Label status=new Label(),nextAction=new Label(),sourceInfo=new Label();readonly ProgressBar progress=new ProgressBar();
+    bool running; string target, optionalSource; readonly object logGate=new object();
     public SetupWindow(string initial) {
         Text="片炉 PianForge 安装向导";Font=new Font("Microsoft YaHei UI",10F);Size=new Size(850,760);MinimumSize=new Size(720,580);StartPosition=FormStartPosition.CenterScreen;
         var root=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(22),ColumnCount=1,RowCount=9};Controls.Add(root);
@@ -741,13 +883,21 @@ internal sealed class SetupWindow : Form {
         root.Controls.Add(new Label{Text="无需手动配置 Python、FFmpeg、OCR、语音和抠像模型。自动检测并使用本机已有兼容组件，不重复下载模型；只按实际缺失量判断空间，初步准备约 512 MB。全新电脑可能需要联网下载数 GB；Edge TTS 仍需联网。点击安装即同意按组件原发布方许可下载使用。",Dock=DockStyle.Fill});
         var line=new TableLayoutPanel{ColumnCount=2,Dock=DockStyle.Fill};line.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));line.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,102));
         pathBox.Text=initial??SetupCore.DefaultTarget();pathBox.Dock=DockStyle.Fill;browse.Text="浏览…";browse.Dock=DockStyle.Fill;line.Controls.Add(pathBox);line.Controls.Add(browse);root.Controls.Add(line);
-        var sourceLine=new TableLayoutPanel{ColumnCount=3,Dock=DockStyle.Fill};sourceLine.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,152));sourceLine.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));sourceLine.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,102));
-        sourceLine.Controls.Add(new Label{Text="已有工程（可选）",Dock=DockStyle.Fill,TextAlign=ContentAlignment.MiddleLeft});
-        sourceBox.Text=SetupCore.AutoSourceRoot()??"";sourceBox.Dock=DockStyle.Fill;sourceLine.Controls.Add(sourceBox);
-        sourceBrowse.Text="选择…";sourceBrowse.Dock=DockStyle.Fill;sourceLine.Controls.Add(sourceBrowse);root.Controls.Add(sourceLine);
-        sourceBrowse.Click+=(s,e)=>{using(var dlg=new FolderBrowserDialog{Description="可选择之前的片炉工程根目录，用于复用已下载模型（留空则自动查找）",ShowNewFolderButton=false}){if(dlg.ShowDialog()==DialogResult.OK)sourceBox.Text=dlg.SelectedPath;}};
+        // One installation path is sufficient for ordinary users. Optional alternate source is a separate advanced action, never a required second path.
+        var sourceLine=new TableLayoutPanel{ColumnCount=3,Dock=DockStyle.Fill};sourceLine.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,240));sourceLine.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));sourceLine.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,72));
+        sourceBrowse.Text="高级：另选旧来源（可选）";sourceBrowse.Dock=DockStyle.Fill;sourceLine.Controls.Add(sourceBrowse);
+        sourceInfo.Text="默认自动查找，无需填写";sourceInfo.Dock=DockStyle.Fill;sourceInfo.TextAlign=ContentAlignment.MiddleLeft;sourceInfo.AutoEllipsis=true;sourceLine.Controls.Add(sourceInfo);
+        clearSource.Text="清除";clearSource.Dock=DockStyle.Fill;clearSource.Enabled=false;sourceLine.Controls.Add(clearSource);root.Controls.Add(sourceLine);
+        sourceBrowse.Click+=(s,e)=>{using(var dlg=new FolderBrowserDialog{Description="仅在确实有另一个旧片炉工程或安装目录时选择。本次安装目录会自动复用，无需另选。",ShowNewFolderButton=false}){
+            if(dlg.ShowDialog()==DialogResult.OK){
+                string current=null;try{current=SetupCore.NormalizeRoot(pathBox.Text);}catch{}
+                string chosen=SetupCore.SelectSourceRoot(current,dlg.SelectedPath,null,Log);
+                optionalSource=chosen;sourceInfo.Text=chosen??"已自动忽略此来源；无需手工填写";clearSource.Enabled=chosen!=null;
+            }
+        }};
+        clearSource.Click+=(s,e)=>{optionalSource=null;sourceInfo.Text="默认自动查找，无需填写";clearSource.Enabled=false;};
         status.Text="准备安装。请核对安装位置；已有非片炉项目不会被覆盖。";status.Dock=DockStyle.Fill;status.Font=new Font("Microsoft YaHei UI",11F,FontStyle.Bold);root.Controls.Add(status);
-        nextAction.Text="已有工程位置可留空，安装器会自动检测常见组件。";nextAction.Dock=DockStyle.Fill;root.Controls.Add(nextAction);
+        nextAction.Text="只需选择安装位置。当前安装和本机已有模型自动复用；不需要另填旧工程。";nextAction.Dock=DockStyle.Fill;root.Controls.Add(nextAction);
         logBox.Multiline=true;logBox.ReadOnly=true;logBox.ScrollBars=ScrollBars.Both;logBox.WordWrap=false;logBox.Font=new Font("Consolas",9F);logBox.Dock=DockStyle.Fill;root.Controls.Add(logBox);
         progress.Dock=DockStyle.Fill;progress.Style=ProgressBarStyle.Blocks;root.Controls.Add(progress);
         var buttons=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.RightToLeft};
@@ -758,7 +908,27 @@ internal sealed class SetupWindow : Form {
         openLog.Click+=(s,e)=>OpenCurrentLog();
         browse.Click+=(s,e)=>{using(var dlg=new FolderBrowserDialog{Description="请选择片炉安装位置",ShowNewFolderButton=true}){if(dlg.ShowDialog()==DialogResult.OK){string p=dlg.SelectedPath;pathBox.Text=SetupCore.IsOwned(p)?p:Path.Combine(p,"PianForge");}}};
         install.Click+=async(s,e)=>await StartInstall();close.Click+=(s,e)=>Close();open.Click+=(s,e)=>{try{SetupCore.Launch(target);Close();}catch(Exception ex){MessageBox.Show(ex.Message,"无法启动");}};
+        pathBox.TextChanged+=(s,e)=>UpdateInstallMode();UpdateInstallMode();
         FormClosing+=(s,e)=>{if(running){e.Cancel=true;MessageBox.Show("当前正在配置运行组件。请等待当前步骤结束；已完成文件会保留供重试。","正在安装");}};
+    }
+    void UpdateInstallMode(){
+        if(running)return;
+        bool owned=false;string p=null;
+        try{p=SetupCore.NormalizeRoot(pathBox.Text);owned=SetupCore.IsOwned(p);}catch{}
+        if(optionalSource!=null&&p!=null){
+            string resolved=SetupCore.SelectSourceRoot(p,optionalSource,null,s=>{});
+            if(resolved==null){optionalSource=null;sourceInfo.Text="默认自动查找，无需填写";clearSource.Enabled=false;}
+        }
+        if(String.IsNullOrWhiteSpace(pathBox.Text)){
+            install.Text="选择安装位置";
+            status.ForeColor=SystemColors.ControlText;status.Text="请明确选择安装位置；如需升级/修复，请浏览到原来的片炉安装文件夹。";
+            nextAction.Text="存在多个已验证旧安装时不会自动猜选。只需一个安装位置，不需另填旧工程。";
+            return;
+        }
+        install.Text=owned?"升级/修复现有安装":"一键完整安装";
+        status.ForeColor=SystemColors.ControlText;
+        status.Text=owned?"已识别片炉原安装；升级/修复将保留原项目、模型和缓存。":"准备安装。选择安装位置；已有非片炉项目不会被覆盖。";
+        nextAction.Text=owned?"无需卸载，也无需将当前安装路径再填作旧来源。片炉会自动检测并仅修复缺失组件。":"只需选择安装位置。已有组件自动查找、复用。";
     }
     void Log(string line){
         string stamp=DateTime.Now.ToString("HH:mm:ss")+" "+line;
@@ -795,7 +965,7 @@ internal sealed class SetupWindow : Form {
     }
     async Task StartInstall(){
         if(running)return;try{target=SetupCore.NormalizeRoot(pathBox.Text);SetupCore.ValidateTargetForInstall(target);}catch(Exception ex){MessageBox.Show(ex.Message,"安装位置");return;}
-        string source=sourceBox.Text;running=true;install.Enabled=browse.Enabled=pathBox.Enabled=sourceBox.Enabled=sourceBrowse.Enabled=close.Enabled=open.Enabled=false;
+        string source=optionalSource;running=true;install.Enabled=browse.Enabled=pathBox.Enabled=sourceBrowse.Enabled=clearSource.Enabled=close.Enabled=open.Enabled=false;
         status.ForeColor=SystemColors.ControlText;status.Text="正在核验已有组件，只修复缺失或失败项目…";nextAction.Text="安装过程可能需要几分钟；可随时复制或打开本次日志。";progress.Style=ProgressBarStyle.Marquee;
         try{
             var result=await Task.Run(()=>SetupCore.Install(target,false,null,null,source,false,Log));
@@ -808,7 +978,7 @@ internal sealed class SetupWindow : Form {
             nextAction.Text="已保留现有内容。可打开或复制日志，处理后点击修复缺失/失败组件。";
             install.Text="修复缺失/失败组件";progress.Style=ProgressBarStyle.Blocks;progress.Value=0;
         }
-        finally{running=false;install.Enabled=browse.Enabled=pathBox.Enabled=sourceBox.Enabled=sourceBrowse.Enabled=close.Enabled=true;}
+        finally{running=false;install.Enabled=browse.Enabled=pathBox.Enabled=sourceBrowse.Enabled=close.Enabled=true;clearSource.Enabled=optionalSource!=null;}
     }
 }
 

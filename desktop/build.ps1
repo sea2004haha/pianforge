@@ -1,5 +1,5 @@
 param(
-    [string]$OutputPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\PianForge-Setup-v0.3.2-final.exe'),
+    [string]$OutputPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\PianForge-Setup-v0.3.3-final.exe'),
     [string]$WebView2Package = (Join-Path $env:USERPROFILE '.nuget\packages\microsoft.web.webview2\1.0.4314.35'),
     [string]$TestedShellPath, [string]$TestedShellSha256,
     [string]$OCRBundlePath = (Join-Path $PSScriptRoot 'obj\ocr-offline-resources')

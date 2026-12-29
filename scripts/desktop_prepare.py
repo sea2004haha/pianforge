@@ -563,16 +563,49 @@ def _explicit_path(key):
     return None
 
 
+def _optional_source(source_root: Path | None) -> tuple[Path | None, bool]:
+    """Recognize only an explicit development or owned desktop root.
+    An invalid optional choice must not prevent ordinary local discovery.
+    """
+    if source_root is None:
+        return None, False
+    try:
+        source = source_root.resolve()
+        target = _explicit_path("PIANFORGE_INSTALL_ROOT")
+        ancestor = False
+        if target is not None:
+            target = target.resolve()
+            if source == target:
+                log("[INFO] 已选择当前安装目录，继续复用本地缓存。")
+                return None, False
+            if target in source.parents:
+                raise ValueError("source inside target")
+            ancestor = source in target.parents
+        marker = source/".pianforge-install"
+        app = source/"app"
+        if (not ancestor and marker.is_file() and marker.stat().st_size <= 128
+                and marker.read_text(encoding="utf8") == "PianForge.Desktop.Install.v1"
+                and all((app/name).is_file() for name in
+                        ("server.py", "requirements.txt", "install-manifest.txt"))):
+            return source, True
+        if (not marker.exists() and source.is_dir()
+                and (source/"server.py").is_file()
+                and (source/"requirements.txt").is_file()
+                and (not ancestor or (source/"engine").is_dir())):
+            return source, False
+    except (OSError, ValueError, RuntimeError):
+        pass
+    log("[WARN] 可选来源目录无效或不是片炉目录，已跳过，继续自动搜索本地缓存。")
+    return None, False
+
+
 def discover_existing(source_root: Path | None, profile: str = "full") -> dict:
     """Discover only the current install, an explicitly identified source
-    checkout, and known ordinary model caches; no recursive disk search.
-    All external weights are referenced, never copied or modified.
+    checkout or owned install, and known ordinary model caches.
+    External weights are referenced, never copied or modified.
     """
     home = Path.home()
-    source = source_root.resolve() if source_root is not None else None
-    if source is not None and not (source.is_dir() and (source/"server.py").is_file()
-                                   and (source/"requirements.txt").is_file()):
-        raise ValueError("来源目录不是片炉项目（需有 server.py 和 requirements.txt）")
+    source, installed_source = _optional_source(source_root)
     env = {}
     details = []
     mib = 2**20
@@ -647,6 +680,11 @@ def discover_existing(source_root: Path | None, profile: str = "full") -> dict:
             if source is not None:
                 candidates += [source/"models"/name, source/"models"/"paddlex"/"official_models"/name,
                                source/"data"/"models"/"paddlex"/"official_models"/name]
+                if installed_source:
+                    candidates += [source/"cache"/"paddle"/"official_models"/name,
+                                   source/"models"/"ocr-bundled"/name,
+                                   source/"models"/"ocr-repair-v1"/name,
+                                   source/"app"/"models"/"bundled-ocr"/name]
             # Existing valid/shared/private resources first; an exact bundled
             # resource supersedes any corrupted or incomplete directory.
             candidates += [penv.models_dir()/"ocr-bundled"/name,
@@ -670,6 +708,8 @@ def discover_existing(source_root: Path | None, profile: str = "full") -> dict:
             hub_roots += [source/"models",source/"models"/"huggingface"/"hub",
                           source/"data"/"models"/"huggingface"/"hub"]
             candidates.append(source/"models"/"faster-whisper-small")
+            if installed_source:
+                hub_roots.append(source/"cache"/"huggingface"/"hub")
         for one in _unique_paths(hub_roots):
             snapshots = one/"models--Systran--faster-whisper-small"/"snapshots"
             try:
@@ -691,6 +731,8 @@ def discover_existing(source_root: Path | None, profile: str = "full") -> dict:
         if source is not None:
             candidates += [source/"models"/"u2net",source/"models"/".rembg",
                            source/"models"/"rembg",source/"data"/"models"/"u2net"]
+            if installed_source:
+                candidates.append(source/"cache"/"u2net")
         chosen = next((p for p in _unique_paths(candidates)
                        if all(_u2net_in(p, name) is not None for name in U2NET_DIGESTS)),None)
         if chosen is not None:

@@ -279,7 +279,7 @@ def test_server_environment_endpoints(monkeypatch):
     r = client.get("/api/environment/jobs/env_missing")
     assert r.status_code == 404 and "不存在" in r.json()["detail"]
     r = client.get("/api/health")
-    assert r.status_code == 200 and r.json()["version"] == "0.3.2" and r.json()["environment_ready"] is True
+    assert r.status_code == 200 and r.json()["version"] == "0.3.3" and r.json()["environment_ready"] is True
 
 
 def _report_for_bootstrap(launch_ready: bool, ready: bool) -> dict:

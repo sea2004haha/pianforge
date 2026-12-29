@@ -366,7 +366,7 @@ internal sealed class MainWindow : Form
                 if(proof!="null" && proof!="undefined")break;await Task.Delay(250);
             }
             var parsed=json.DeserializeObject(proof) as Dictionary<string,object>;
-            bool ok=parsed!=null && Field(parsed,"version")=="0.3.2" &&
+            bool ok=parsed!=null && Field(parsed,"version")=="0.3.3" &&
                 new[]{"ready","bridge","health","storagePicker","storage","template","output","batch","desktopMode"}.All(key=>Field(parsed,key)=="True");
             using(var untrusted=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false})){
                 using(var noAuth=await untrusted.GetAsync(new Uri(origin,"/api/health"))) {
