@@ -1,0 +1,3 @@
+# 仅运行测试时需要：pip install -r requirements-dev.txt && python -m playwright install chromium
+pytest==9.0.2
+playwright==1.60.0

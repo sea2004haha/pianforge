@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
+
+# Model weights are fetched separately (see scripts/fetch_models.py)
+models/*
+!models/README.md
+
+# Runtime state: projects, cached template packs, jobs and temp renders
+data/
+
+# Test and editor output
+tests/e2e_shots/
+tests/_e2e_server.log
+*.log
+.DS_Store
+Thumbs.db

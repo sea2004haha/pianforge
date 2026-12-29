@@ -1,0 +1,44 @@
+{
+  "ok": true,
+  "auto_analyze": {
+    "project_id": "p_6525436e",
+    "analyze_url": "http://127.0.0.1:8766/api/projects/p_6525436e/analyze"
+  },
+  "output": {
+    "id": "fb4f30",
+    "title": "浏览器上传重排",
+    "duration": 3.333,
+    "labels": [
+      "新蓝底第一句",
+      "新弹第二句",
+      "额外第三句"
+    ],
+    "text_count": 3,
+    "sprite_count": 1,
+    "timing": {
+      "mode": "voice",
+      "scale": 1.9455,
+      "old_speech": 1.1,
+      "new_voice_end": 2.14,
+      "voice_delay": 0.24
+    },
+    "audio": {
+      "voice": true,
+      "voice_dur": 1.9,
+      "bgm": true,
+      "bgm_mode": "from_start",
+      "bgm_vol": 0.52,
+      "bgm_delay": 0.0,
+      "sfx_count": 4
+    }
+  },
+  "ui": {
+    "cards": 1,
+    "text": "最新出炉 · #fb4f30\n2026-12-29 06:15\n浏览器上传重排\n180×320\n3.3s\n107 KB\n自定义底图\n上传配音\n节奏同步\n×1.95\n\n新标签：新蓝底第一句 / 新弹第二句 / 额外第三句 · 4 个卡点音效\n\n下载成片\n下载封面",
+    "videoSrc": "/media/p_12345678/outputs/new_fb4f30.mp4",
+    "poster": "/media/p_12345678/outputs/new_fb4f30_poster.jpg",
+    "fit": "contain",
+    "toast": "已上传底图并自动选用：新蓝底.png",
+    "btnDisabled": false
+  }
+}

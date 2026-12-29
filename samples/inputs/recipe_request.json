@@ -1,0 +1,16 @@
+{
+  "title": "芒果保鲜三步法",
+  "hook_text": "很多人把芒果买回家，随手往冰箱一塞，没两天就又黑又软？先别急着怪芒果！记住三步：看果蒂、摸软硬、闻果香。最后一步最容易被忽略！",
+  "labels": ["看果蒂", "摸软硬", "闻果香"],
+  "background": {"kind": "asset", "asset_id": "a_23a68ab9ee"},
+  "voice": {"provider": "edge", "voice": "zh-CN-YunxiNeural", "rate": "+8%", "pitch": "+0Hz"},
+  "bgm": {"source": "ref"},
+  "sprite_ids": ["s01", "s02", "s03"],
+  "sfx": true,
+  "sync_timing": true,
+  "duration": 8.433,
+  "seed": 20261229,
+  "text_size_scale": 1.0,
+  "fill": "#FFE15A",
+  "stroke": "#231735"
+}

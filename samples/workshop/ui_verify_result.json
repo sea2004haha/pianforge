@@ -1,0 +1,137 @@
+{
+  "url": "http://127.0.0.1:8765",
+  "templates": 6,
+  "overview": "6 / 6 | 就绪模板 | 6 | 背景素材 | 0 | 正在生成 | 6 | 已出成片",
+  "template_names": [
+    "狗狗 · 撒娇小心思",
+    "狗狗 · 大特写",
+    "水果 · 夏日元气",
+    "绿植 · 治愈日常",
+    "多肉盆栽 · 萌趣",
+    "发布页 · 关注引导"
+  ],
+  "bg_cards": 6,
+  "summary": "1 | 就绪模板 | × | 1 | 新背景 | = | 1 | 条成片 | 输出规格 | 跟随模板竖屏 | 原声音轨 | 保留并校验 | 预计耗时 | 约 23 秒",
+  "gen_label": "批量生成 1 条成片",
+  "video_play_error": null,
+  "videos": [
+    {
+      "src": "http://127.0.0.1:8765/workshop_media/jobs/j_3a8ec49b/item_001/output.mp4",
+      "poster": "http://127.0.0.1:8765/workshop_media/jobs/j_3a8ec49b/item_001/poster.jpg",
+      "readyState": 4,
+      "error": null,
+      "dur": 9.799002,
+      "currentTime": 0.530362,
+      "paused": false,
+      "videoWidth": 720,
+      "videoHeight": 1080
+    },
+    {
+      "src": "http://127.0.0.1:8765/workshop_media/jobs/j_f8ddb3fc/item_001/output.mp4",
+      "poster": "http://127.0.0.1:8765/workshop_media/jobs/j_f8ddb3fc/item_001/poster.jpg",
+      "readyState": 0,
+      "error": null,
+      "dur": NaN,
+      "currentTime": 0,
+      "paused": true,
+      "videoWidth": 0,
+      "videoHeight": 0
+    },
+    {
+      "src": "http://127.0.0.1:8765/workshop_media/jobs/j_a516fa43/item_001/output.mp4",
+      "poster": "http://127.0.0.1:8765/workshop_media/jobs/j_a516fa43/item_001/poster.jpg",
+      "readyState": 0,
+      "error": null,
+      "dur": NaN,
+      "currentTime": 0,
+      "paused": true,
+      "videoWidth": 0,
+      "videoHeight": 0
+    },
+    {
+      "src": "http://127.0.0.1:8765/workshop_media/jobs/j_ee73ff5d/item_001/output.mp4",
+      "poster": "http://127.0.0.1:8765/workshop_media/jobs/j_ee73ff5d/item_001/poster.jpg",
+      "readyState": 0,
+      "error": null,
+      "dur": NaN,
+      "currentTime": 0,
+      "paused": true,
+      "videoWidth": 0,
+      "videoHeight": 0
+    },
+    {
+      "src": "http://127.0.0.1:8765/workshop_media/jobs/j_a07154e1/item_001/output.mp4",
+      "poster": "http://127.0.0.1:8765/workshop_media/jobs/j_a07154e1/item_001/poster.jpg",
+      "readyState": 0,
+      "error": null,
+      "dur": NaN,
+      "currentTime": 0,
+      "paused": true,
+      "videoWidth": 0,
+      "videoHeight": 0
+    },
+    {
+      "src": "http://127.0.0.1:8765/workshop_media/jobs/j_0fc30aa0/item_001/output.mp4",
+      "poster": "http://127.0.0.1:8765/workshop_media/jobs/j_0fc30aa0/item_001/poster.jpg",
+      "readyState": 0,
+      "error": null,
+      "dur": NaN,
+      "currentTime": 0,
+      "paused": true,
+      "videoWidth": 0,
+      "videoHeight": 0
+    }
+  ],
+  "downloads": [
+    {
+      "href": "/workshop_media/jobs/j_3a8ec49b/item_001/output.mp4",
+      "status": 200,
+      "bytes": 3766968,
+      "content_type": "video/mp4"
+    },
+    {
+      "href": "/workshop_media/jobs/j_f8ddb3fc/item_001/output.mp4",
+      "status": 200,
+      "bytes": 1354659,
+      "content_type": "video/mp4"
+    },
+    {
+      "href": "/workshop_media/jobs/j_a516fa43/item_001/output.mp4",
+      "status": 200,
+      "bytes": 1661521,
+      "content_type": "video/mp4"
+    },
+    {
+      "href": "/workshop_media/jobs/j_ee73ff5d/item_001/output.mp4",
+      "status": 200,
+      "bytes": 925633,
+      "content_type": "video/mp4"
+    },
+    {
+      "href": "/workshop_media/jobs/j_a07154e1/item_001/output.mp4",
+      "status": 200,
+      "bytes": 1500864,
+      "content_type": "video/mp4"
+    },
+    {
+      "href": "/workshop_media/jobs/j_0fc30aa0/item_001/output.mp4",
+      "status": 200,
+      "bytes": 2032966,
+      "content_type": "video/mp4"
+    }
+  ],
+  "output_texts": [
+    "MP4 · 竖屏 | 狗狗 · 大特写 → 花海草甸 |  | 《狗狗 · 大特写》换背景 → 花海草甸 |  | 12-29 06:12 · 9.8s · 3.6 MB · 720×1080 | 预制快渲 | 原声校验一致 | 缓推 3.5% | MD5=9bb7 | 下载成片 | 再配一版",
+    "MP4 · 竖屏 | 发布页 · 关注引导 → 温暖咖啡馆 |  | 《发布页 · 关注引导》换背景 → 温暖咖啡馆 |  | 12-29 06:08 · 8.2s · 1.3 MB · 720×1080 | 预制快渲 | 原声校验一致 | 缓推 3.5% | MD5=0d26 | 下载成片 | 再配一版",
+    "MP4 · 竖屏 | 多肉盆栽 · 萌趣 → 城市夜色 |  | 《多肉盆栽 · 萌趣》换背景 → 城市夜色 |  | 12-29 06:08 · 8.2s · 1.6 MB · 720×1080 | 预制快渲 | 原声校验一致 | 缓推 3.5% | MD5=ce93 | 下载成片 | 再配一版",
+    "MP4 · 竖屏 | 绿植 · 治愈日常 → 海边日落 |  | 《绿植 · 治愈日常》换背景 → 海边日落 |  | 12-29 06:08 · 8.2s · 903.9 KB · 720×1080 | 预制快渲 | 原声校验一致 | 缓推 3.5% | MD5=48c4 | 下载成片 | 再配一版",
+    "MP4 · 竖屏 | 水果 · 夏日元气 → 雪山湖泊 |  | 《水果 · 夏日元气》换背景 → 雪山湖泊 |  | 12-29 06:08 · 8.2s · 1.4 MB · 720×1080 | 预制快渲 | 原声校验一致 | 缓推 3.5% | MD5=196b | 下载成片 | 再配一版",
+    "MP4 · 竖屏 | 狗狗 · 撒娇小心思 → 森林晨雾 |  | 《狗狗 · 撒娇小心思》换背景 → 森林晨雾 |  | 12-29 06:08 · 8.2s · 1.9 MB · 720×1080 | 预制快渲 | 原声校验一致 | 缓推 3.5% | MD5=0aaa | 下载成片 | 再配一版"
+  ],
+  "matting_badges": 6,
+  "pack_badges": 6,
+  "live_matting_badges": 0,
+  "legacy_ok": true,
+  "legacy_title": "片炉 | PIANFORGE |  | 把爆款，拆开重炼。 |  | 模板换背景工坊 | 导入参考视频 | 从本机路径导入 |   | 导入整个文件夹 | 导入单个文件 | 素材库 | 1 条参考片 | 0:08 | 芒果保鲜参考.mp4 | 已拆解 | 3 字槽 · 3 图层 · 1 成片 | 本地引擎就绪 · 拆解与合成在本机 | FFmpeg · PaddleOCR · 抠图 · T",
+  "errors": []
+}

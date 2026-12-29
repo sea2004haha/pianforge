@@ -1,0 +1,372 @@
+"""片炉 PianForge · 预制快渲层（Template Pack）
+
+参考片只需做一次重活：背景引导抠像（BGM HD）把每一帧的「后加叠加层」烘成
+带透明度的无损 RGBA 前景视频（foreground.mkv，FFV1 无损），连同原音轨一起
+存进模板目录的 ``pack/``。之后换任意背景不再逐帧跑模型，只做透明合成：
+
+    out = background * (1 - alpha) + foreground * alpha
+
+对 720x1080·30fps·约 8 秒的模板，出片从「每换一个背景重抠 2~3 分钟」降到
+「几秒钟」，而且同一模板的输出保持一致（不会这次抠得好、下次抠得差）。
+
+CLI::
+
+    python -m engine.template_pack bake   --template-dir <dir> --source <mp4>
+    python -m engine.template_pack render --template-dir <dir> --background <img|mp4> --output <mp4>
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .template import (
+    FFMPEG,
+    _bgm_matte,
+    _bgm_session,
+    _emit,
+    _ffmpeg_audio_args,
+    cover_image,
+    probe,
+    read_background,
+    salvage_overlay_mask,
+)
+
+PACK_SCHEMA = 1
+
+
+def pack_dir_for(template_dir: str | Path) -> Path:
+    return Path(template_dir) / "pack"
+
+
+def load_pack(template_dir: str | Path) -> dict | None:
+    """返回 pack 元数据（并校验前景文件存在）；无有效 pack 返回 None。"""
+    pdir = pack_dir_for(template_dir)
+    meta_path = pdir / "pack.json"
+    if not meta_path.exists():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        fg = pdir / str(meta.get("foreground") or "foreground.mkv")
+        if not fg.exists() or fg.stat().st_size < 1024:
+            return None
+        if int(meta.get("frames") or 0) <= 0:
+            return None
+        meta["_dir"] = str(pdir)
+        return meta
+    except Exception:
+        return None
+
+
+def _atomic_json(path: Path, data: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_exact(stream, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _extract_audio(source_video: Path, pdir: Path, has_audio: bool, codec: str | None) -> tuple[str | None, str | None]:
+    """把模板音轨独立存进 pack，出片时不再依赖原视频文件路径。"""
+    if not has_audio:
+        return None, None
+    codec = str(codec or "").lower()
+    if codec == "mp3":
+        name, acodec, copy_args = "audio.mp3", "mp3", ["-c:a", "copy"]
+    elif codec == "aac":
+        name, acodec, copy_args = "audio.m4a", "aac", ["-c:a", "copy"]
+    else:
+        name, acodec, copy_args = "audio.m4a", "aac", ["-c:a", "aac", "-b:a", "192k"]
+    final = pdir / name
+    tmp = pdir / (name + ".tmp" + Path(name).suffix)
+    cmd = [FFMPEG, "-y", "-v", "error", "-i", str(source_video), "-vn", "-map", "0:a:0", *copy_args,
+           "-f", "mp4" if name.endswith(".m4a") else "mp3", str(tmp)]
+    # 用 mp4/m4a 容器包 AAC、mp3 容器包 MP3；copy 原流不重编码。
+    cp = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if cp.returncode != 0 or not tmp.exists():
+        raise RuntimeError("提取模板音轨失败：" + cp.stderr.decode("utf-8", "replace")[-400:])
+    os.replace(tmp, final)
+    return name, acodec
+
+
+def bake_pack(template_dir: str | Path, source_video: str | Path, *, src_meta: dict | None = None,
+              clean_path: str | Path | None = None, progress=None) -> dict:
+    """一次性把整条模板烘成 RGBA 透明前景层 + 音轨（FFV1 无损，体积换速度）。
+
+    烘层沿用与实时渲染完全相同的 BGM HD + 清晰叠加层回贴逻辑；首帧 alpha=0，
+    未变化像素 alpha=0（改背景时严格输出新底图），被回贴的清晰字幕/贴纸 alpha=1。
+    """
+    template_dir = Path(template_dir); source_video = Path(source_video)
+    clean_path = Path(clean_path) if clean_path else template_dir / "clean.jpg"
+    if not clean_path.exists():
+        raise RuntimeError("模板缺少 clean.jpg，请先完成首帧分析")
+    if src_meta is None:
+        src_meta = probe(source_video)
+    W, H = int(src_meta["width"]), int(src_meta["height"])
+    fps = float(src_meta.get("fps") or 30.0)
+    duration = float(src_meta.get("duration") or 0.0)
+    pdir = pack_dir_for(template_dir)
+    pdir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    _emit(progress, 0.01, "预制快渲层 · 加载抠像模型…")
+    clean = cv2.imdecode(np.fromfile(str(clean_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+    if clean is None:
+        raise RuntimeError("clean.jpg 无法读取")
+    if clean.shape[1] != W or clean.shape[0] != H:
+        clean = cv2.resize(clean, (W, H), interpolation=cv2.INTER_AREA)
+
+    cap = cv2.VideoCapture(str(source_video))
+    if not cap.isOpened():
+        raise RuntimeError("无法打开模板源视频")
+    total_hint = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    total_est = max(1, total_hint if total_hint > 0 else int(round(duration * fps)))
+    fg_name = "foreground.mkv"
+    fg_tmp = pdir / ("foreground.tmp." + str(os.getpid()) + ".mkv")
+    fg_final = pdir / fg_name
+    cmd = [FFMPEG, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{W}x{H}",
+           "-r", f"{fps:.6f}", "-i", "-", "-map", "0:v:0", "-c:v", "ffv1", "-level", "3",
+           "-g", "1", "-slices", "4", "-slicecrc", "1", "-pix_fmt", "bgra", str(fg_tmp)]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    frames_done = 0
+    layer = np.empty((H, W, 4), dtype=np.uint8)
+
+    def write_layer(idx: int, frame: np.ndarray | None, session):
+        nonlocal layer
+        if idx == 0 or frame is None:
+            layer[..., :3] = 0
+            layer[..., 3] = 0
+        else:
+            changed = cv2.absdiff(frame, clean).max(axis=2) > 3.0
+            alpha, fgr = _bgm_matte(session, frame, clean)
+            # 按 composite_matted 的同一规则生成等价 RGBA：
+            #   out = base*(1-a) + fgr*a（未变化 -> base；回贴组件 -> 原帧）
+            a = np.where(changed, alpha, 0.0)
+            rgb = np.clip(fgr, 0, 255)
+            chosen = salvage_overlay_mask(frame, clean, alpha)
+            if chosen.any():
+                a = np.where(chosen, 1.0, a)
+                rgb = np.where(chosen[..., None], frame.astype(np.float32), rgb)
+            layer[..., :3] = np.clip(rgb + 0.5, 0, 255).astype(np.uint8)
+            layer[..., 3] = np.clip(a * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        try:
+            proc.stdin.write(layer.tobytes())
+        except (BrokenPipeError, ValueError) as e:
+            raise RuntimeError("快渲层编码器提前退出：" + str(e))
+
+    try:
+        ok, first = cap.read()
+        if not ok or first is None:
+            raise RuntimeError("模板视频没有可读画面")
+        session = _bgm_session()
+        write_layer(0, None, session)
+        frames_done = 1
+        idx = 1
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            if frame.shape[1] != W or frame.shape[0] != H:
+                frame = cv2.resize(frame, (W, H), interpolation=cv2.INTER_AREA)
+            write_layer(idx, frame, session)
+            idx += 1
+            frames_done += 1
+            if idx % 8 == 0 or idx == total_est:
+                _emit(progress, 0.03 + 0.88 * min(1.0, idx / float(total_est)),
+                      f"预制快渲层 · 抠像烘焙 {idx}/{total_est} 帧")
+    finally:
+        cap.release()
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        err = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
+        rc = proc.wait()
+    if rc != 0 or not fg_tmp.exists():
+        try: fg_tmp.unlink(missing_ok=True)
+        except Exception: pass
+        raise RuntimeError("快渲层编码失败：" + err[-700:])
+    os.replace(fg_tmp, fg_final)
+    _emit(progress, 0.94, "预制快渲层 · 封装原音轨…")
+    audio_name, audio_codec = _extract_audio(source_video, pdir, bool(src_meta.get("has_audio")),
+                                             src_meta.get("audio_codec"))
+    meta = {
+        "schema": PACK_SCHEMA,
+        "width": W, "height": H, "fps": round(fps, 6), "frames": frames_done,
+        "duration": round(duration, 3),
+        "foreground": fg_name, "foreground_codec": "ffv1_bgra", "foreground_bytes": fg_final.stat().st_size,
+        "has_audio": bool(src_meta.get("has_audio")), "audio_file": audio_name, "audio_codec": audio_codec,
+        "matting_mode": "background_matting", "source_video": str(source_video),
+        "baked_at": time.time(), "bake_seconds": round(time.time() - t0, 2),
+    }
+    _atomic_json(pdir / "pack.json", meta)
+    _emit(progress, 1.0, f"预制快渲层完成（{frames_done} 帧，{meta['bake_seconds']}s）")
+    return meta
+
+
+def render_pack(template_dir: str | Path, background_path: str | Path, output_path: str | Path, *,
+                motion: float = 0.035, crf: int = 20, preset: str = "veryfast", progress=None) -> dict:
+    """从预制透明层 + 新背景出片：只做 alpha 合成 + H.264 编码（+ 原音轨直通）。"""
+    template_dir = Path(template_dir); output_path = Path(output_path)
+    meta = load_pack(template_dir)
+    if not meta:
+        raise RuntimeError("模板缺少预制快渲层，请先烘焙 template pack")
+    pdir = Path(meta["_dir"])
+    fg = pdir / str(meta["foreground"])
+    W, H = int(meta["width"]), int(meta["height"])
+    fps = float(meta.get("fps") or 30.0)
+    total = int(meta["frames"])
+    duration = float(meta.get("duration") or total / fps)
+    has_audio = bool(meta.get("has_audio"))
+    audio_codec = meta.get("audio_codec")
+    audio_path = pdir / str(meta.get("audio_file") or "")
+    if has_audio and not audio_path.exists():
+        raise RuntimeError("快渲层缺少音轨文件")
+    t0 = time.time()
+    _emit(progress, 0.03, "快渲 · 读取透明前景层…")
+    bg_orig = read_background(background_path, W, H)
+    out_tmp = output_path.with_suffix(".tmp.mp4")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    enc_cmd = [FFMPEG, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}",
+               "-r", f"{fps:.6f}", "-i", "-"]
+    if has_audio:
+        enc_cmd += ["-i", str(audio_path), "-map", "0:v:0", "-map", "1:a:0?"]
+    enc_cmd += ["-c:v", "libx264", "-preset", preset, "-crf", str(int(crf)), "-pix_fmt", "yuv420p",
+                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]
+    enc_cmd += _ffmpeg_audio_args({"has_audio": has_audio, "audio_codec": audio_codec})
+    enc_cmd += ["-movflags", "+faststart", str(out_tmp)]
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    dec = subprocess.Popen([FFMPEG, "-v", "error", "-i", str(fg), "-f", "rawvideo", "-pix_fmt", "bgra", "-"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    motion = max(0.0, min(0.2, float(motion or 0.0)))
+    frame_bytes = W * H * 4
+    base_cache: dict[int, np.ndarray] = {}
+
+    def base_for_idx(idx: int) -> np.ndarray:
+        key = 0 if motion <= 0 else int(idx // 6)
+        cached = base_cache.get(key)
+        if cached is not None:
+            return cached
+        frame_idx = 0 if key == 0 else min(total, key * 6)
+        scale = 1.0 + motion * (frame_idx / float(total))
+        base_u8 = cover_image(bg_orig, W, H, scale=scale) if scale > 1.0005 else bg_orig
+        base_cache[key] = base_u8
+        return base_u8
+
+    frames_done = 0
+    try:
+        for idx in range(total):
+            raw = _read_exact(dec.stdout, frame_bytes)
+            if len(raw) != frame_bytes:
+                raise RuntimeError(f"快渲层帧数不足：期望 {total}，读到 {idx}")
+            layer = np.frombuffer(raw, dtype=np.uint8).reshape(H, W, 4)
+            base = base_for_idx(idx)
+            alpha_u8 = layer[..., 3]
+            if idx == 0 or not alpha_u8.any():
+                out = base.copy()
+            else:
+                a = alpha_u8.astype(np.float32) * (1.0 / 255.0)
+                a3 = a[..., None]
+                out = (a3 * layer[..., :3].astype(np.float32) +
+                       (1.0 - a3) * base.astype(np.float32) + 0.5).astype(np.uint8)
+            try:
+                enc.stdin.write(out.tobytes())
+            except (BrokenPipeError, ValueError) as e:
+                raise RuntimeError("视频编码器提前退出：" + str(e))
+            frames_done += 1
+            if (idx + 1) % 15 == 0 or idx + 1 == total:
+                _emit(progress, 0.08 + 0.85 * ((idx + 1) / float(total)),
+                      f"快渲 · 透明合成 {idx + 1}/{total} 帧")
+        if _read_exact(dec.stdout, 1):
+            raise RuntimeError("快渲层帧数多于元数据，请重新烘焙")
+    finally:
+        try:
+            dec.stdout.close()
+        except Exception:
+            pass
+        derr = dec.stderr.read().decode("utf-8", "replace") if dec.stderr else ""
+        drc = dec.wait()
+        try:
+            if enc.stdin:
+                enc.stdin.close()
+        except Exception:
+            pass
+        eerr = enc.stderr.read().decode("utf-8", "replace") if enc.stderr else ""
+        erc = enc.wait()
+    if drc != 0:
+        try: out_tmp.unlink(missing_ok=True)
+        except Exception: pass
+        raise RuntimeError("快渲层解码失败：" + derr[-700:])
+    if erc != 0 or not out_tmp.exists() or out_tmp.stat().st_size < 1000:
+        try: out_tmp.unlink(missing_ok=True)
+        except Exception: pass
+        raise RuntimeError("快渲编码失败：" + eerr[-700:])
+    os.replace(out_tmp, output_path)
+    _emit(progress, 0.99, "写入成片…")
+    out_meta = {"width": W, "height": H, "fps": round(fps, 3), "frames_rendered": frames_done,
+                "duration": round(duration, 3), "has_audio": has_audio,
+                "audio_codec": audio_codec if has_audio else None,
+                "size": output_path.stat().st_size, "crf": int(crf), "motion": motion,
+                "matting_mode": "baked_pack", "matting_error": "",
+                "render_engine": "prebaked_rgba_composite",
+                "pack_bake_seconds": meta.get("bake_seconds"), "render_seconds": round(time.time() - t0, 2)}
+    _emit(progress, 1.0, "完成")
+    return out_meta
+
+
+def _progress_json_writer(path: str | None):
+    if not path:
+        return None
+    last = {"t": 0.0}
+
+    def cb(pct: float, stage: str):
+        now = time.time()
+        if now - last["t"] < 0.3 and pct < 1.0:
+            return
+        last["t"] = now
+        _atomic_json(Path(path), {"pct": round(float(pct) * 100.0, 1), "stage": stage, "ts": now})
+    return cb
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="PianForge prebaked template pack")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("bake")
+    b.add_argument("--template-dir", required=True)
+    b.add_argument("--source", required=True)
+    b.add_argument("--progress-json")
+    r = sub.add_parser("render")
+    r.add_argument("--template-dir", required=True)
+    r.add_argument("--background", required=True)
+    r.add_argument("--output", required=True)
+    r.add_argument("--motion", type=float, default=0.035)
+    r.add_argument("--crf", type=int, default=20)
+    r.add_argument("--progress-json")
+    a = ap.parse_args(argv)
+    cb = _progress_json_writer(a.progress_json)
+    if a.cmd == "bake":
+        out = bake_pack(a.template_dir, a.source, progress=cb)
+    else:
+        out = render_pack(a.template_dir, a.background, a.output, motion=a.motion, crf=a.crf, progress=cb)
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

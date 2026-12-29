@@ -1,0 +1,1423 @@
+/* ============================================================
+   片炉 PianForge · 模板换背景工坊
+   只需换背景：模板里的主角、贴纸、文字、特效节奏、原声都不动。
+   ============================================================ */
+(function () {
+  'use strict';
+
+  const ICON = (name, cls = '') =>
+    `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+
+  const esc = (v) =>
+    String(v == null ? '' : v).replace(/[&<>"']/g, (c) =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  const fmtDur = (s) => {
+    const n = Number(s);
+    if (!isFinite(n) || n <= 0) return '—';
+    if (n < 60) return n.toFixed(n < 10 ? 1 : 0) + 's';
+    const m = Math.floor(n / 60), r = Math.round(n % 60);
+    return `${m}:${String(r).padStart(2, '0')}`;
+  };
+  const fmtBytes = (n) => {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  };
+  const fmtPct = (n) => (n == null || !isFinite(Number(n)) ? '—' : Number(n).toFixed(1) + '%');
+  const fmtSec = (n) => (n == null || !isFinite(Number(n)) ? '—' : Number(n).toFixed(1) + 's');
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const fmtTime = (ts) => {
+    if (!ts) return '—';
+    const d = new Date(Number(ts) * 1000);
+    if (isNaN(d.getTime())) return '—';
+    return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  };
+  const shortId = (id) => String(id || '');
+
+  const TPL_STATUS = {
+    pending: ['待准备', 'badge-muted'],
+    queued: ['排队中', 'badge-violet'],
+    extracting: ['拆层中', 'badge-orange'],
+    ready: ['模板就绪', 'badge-green'],
+    failed: ['准备失败', 'badge-pink'],
+  };
+  const JOB_STATUS = {
+    queued: ['排队中', 'badge-violet'],
+    running: ['生成中', 'badge-orange'],
+    done: ['已完成', 'badge-green'],
+    partial: ['部分完成', 'badge-orange'],
+    failed: ['失败', 'badge-pink'],
+  };
+  const ITEM_STATUS = {
+    pending: '排队中',
+    running: '渲染中',
+    done: '完成',
+    failed: '失败',
+  };
+
+  const S = {
+    tab: 'templates',
+    overview: null,
+    templates: [],
+    tplTotal: 0,
+    tMap: new Map(),
+    bgs: [],
+    jobs: [],
+    outputs: [],
+    selT: new Set(),
+    selB: new Set(),
+    search: '',
+    tplStatus: '',
+    sortNew: false,
+    limit: 24,
+    motion: 3.5,
+    busyGen: false,
+    genError: '',
+    scanning: false,
+    uploading: false,
+    detail: null,
+    sig: {},
+    inFlight: false,
+    refreshAgain: false,
+    pollTimer: null,
+    searchTimer: null,
+    jobsInit: false,
+    hidden: false,
+  };
+
+  let root = null;
+
+  // ------------------------------------------------------------ API
+  async function api(path, opts = {}) {
+    const init = { method: opts.method || 'GET', headers: { ...(opts.headers || {}) } };
+    if (opts.body instanceof FormData) {
+      init.body = opts.body;
+    } else if (opts.body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+    }
+    let res;
+    try {
+      res = await fetch(path, init);
+    } catch (e) {
+      throw new Error('无法连接本地服务，请确认启动脚本仍在运行');
+    }
+    let data = null;
+    const text = await res.text();
+    if (text) {
+      try { data = JSON.parse(text); } catch (_) { data = null; }
+    }
+    if (!res.ok) {
+      let detail = data && data.detail;
+      if (typeof detail !== 'string') {
+        detail = detail ? JSON.stringify(detail) : (text || `请求失败（HTTP ${res.status}）`);
+      }
+      throw new Error(detail);
+    }
+    return data || {};
+  }
+
+  function toast(msg, kind = 'info', ms = 4200) {
+    const box = document.getElementById('toasts');
+    if (!box) return;
+    const el = document.createElement('div');
+    el.className = `toast ${kind}`;
+    const icon = kind === 'ok' ? 'check' : kind === 'err' ? 'warn' : 'spark';
+    el.innerHTML = `${ICON(icon)}<div>${esc(msg)}</div>`;
+    box.appendChild(el);
+    while (box.children.length > 4) box.removeChild(box.firstElementChild);
+    setTimeout(() => {
+      el.classList.add('out');
+      setTimeout(() => el.remove(), 260);
+    }, ms);
+  }
+
+  // ------------------------------------------------------------ helpers
+  const $ = (sel, scope = root) => (scope ? scope.querySelector(sel) : null);
+  const $$ = (sel, scope = root) => (scope ? Array.from(scope.querySelectorAll(sel)) : []);
+
+  function readySelectedIds() {
+    return [...S.selT].filter((id) => {
+      const t = S.tMap.get(id);
+      return t && t.status === 'ready' && t.source_exists !== false;
+    });
+  }
+  function selectedBgIds() {
+    return [...S.selB].filter((id) => S.bgs.some((b) => b.id === id && b.exists !== false));
+  }
+  function selectedBgCount() {
+    const ids = new Set(S.bgs.filter((b) => b.exists !== false).map((b) => b.id));
+    return [...S.selB].filter((id) => ids.has(id)).length;
+  }
+
+  // ------------------------------------------------------------ shell
+  function panelClass(tab) {
+    return `ws-panel${S.tab === tab ? '' : ' hidden'}`;
+  }
+  function tabClass(tab) {
+    return `ws-tab${S.tab === tab ? ' active' : ''}`;
+  }
+  function tabSel(tab) {
+    return S.tab === tab ? 'true' : 'false';
+  }
+
+  function buildShell() {
+    root.innerHTML = `
+<div id="workshopRoot" class="ws-page">
+  <div id="wsOffline" class="ws-offline hidden" role="alert"></div>
+
+  <header class="ws-hero">
+    <div class="ws-hero-copy">
+      <span class="ws-eyebrow">${ICON('layers', 'ic-sm')} LOCAL TEMPLATE REMIX · 整帧换底，只迁移后加层</span>
+      <h1>换上全新底图，<em>接住原来的节奏。</em></h1>
+      <p>把参考短视频拆成可复用的图文包装与声音模板：新背景整幅铺底，后续弹出的贴纸、文字、图片与特效按原节奏叠回。所有计算都在本机完成，源视频只读、不改。</p>
+    </div>
+    <div class="ws-hero-side">
+      <div id="wsOverviewStats" class="ws-stats"></div>
+      <button id="wsRefreshBtn" class="btn btn-ghost btn-sm" type="button">${ICON('refresh', 'ic-sm')}刷新状态</button>
+    </div>
+  </header>
+
+  <nav class="ws-tabs" role="tablist" aria-label="工坊步骤">
+    <button class="${tabClass('templates')}" data-ws-tab="templates" role="tab" aria-selected="${tabSel('templates')}" type="button">
+      <span class="ws-tab-no">1</span><span class="ws-tab-label">模板库</span><span class="ws-tab-sub">导入 · 拆层</span>
+      <span class="ws-tab-count" id="wsTabCountTemplates">—</span>
+    </button>
+    <button class="${tabClass('generate')}" data-ws-tab="generate" role="tab" aria-selected="${tabSel('generate')}" type="button">
+      <span class="ws-tab-no">2</span><span class="ws-tab-label">换背景生成</span><span class="ws-tab-sub">选模板 × 选背景</span>
+      <span class="ws-tab-count hidden" id="wsTabCountGenerate"></span>
+    </button>
+    <button class="${tabClass('outputs')}" data-ws-tab="outputs" role="tab" aria-selected="${tabSel('outputs')}" type="button">
+      <span class="ws-tab-no">3</span><span class="ws-tab-label">成片与任务</span><span class="ws-tab-sub">进度 · 预览 · 下载</span>
+      <span class="ws-tab-count" id="wsTabCountOutputs">—</span>
+    </button>
+  </nav>
+
+  <!-- ============ 1. 模板库 ============ -->
+  <section class="${panelClass('templates')}" data-panel="templates" role="tabpanel">
+    <div class="ws-tools">
+      <div class="ws-card ws-import-card">
+        <div class="ws-card-head">
+          <div><span class="ws-kicker">01 · 登记模板</span><h3>导入参考短视频</h3></div>
+          <span class="badge badge-muted">只引用，不复制</span>
+        </div>
+        <label class="ws-field">
+          <span>本机文件夹或单个视频路径</span>
+          <div class="ws-input-row">
+            <input id="wsImportPath" class="text-input" type="text" placeholder="例如 E:\\素材\\参考视频（也可以填单个 .mp4）" autocomplete="off" spellcheck="false">
+            <button id="wsScanBtn" class="btn btn-primary" type="button">${ICON('folder')}扫描并登记</button>
+          </div>
+        </label>
+        <div class="ws-options">
+          <label class="ws-check"><input id="wsRecursive" type="checkbox" checked> 递归子文件夹</label>
+          <label class="ws-check"><input id="wsAutoPrepare" type="checkbox" checked> 新登记 ≤ 20 条时自动拆层</label>
+          <span class="ws-hint">整库最多一次扫描 20,000 个文件，原始视频留在原地。</span>
+        </div>
+        <div class="ws-import-foot">
+          <span class="ws-hint">支持 mp4 / mov / m4v / webm / mkv；单个文件不超过 800MB。</span>
+          <label class="btn btn-ghost btn-sm ws-file-label">${ICON('upload', 'ic-sm')}上传参考视频<input id="wsTemplateFiles" type="file" accept="video/mp4,video/quicktime,video/webm,video/x-matroska,.mp4,.mov,.m4v,.webm,.mkv" multiple hidden></label>
+        </div>
+      </div>
+
+      <div class="ws-card ws-prep-card">
+        <div class="ws-card-head">
+          <div><span class="ws-kicker">02 · 拆出叠加层</span><h3>准备模板</h3></div>
+          <span class="badge badge-violet">首帧差异分析</span>
+        </div>
+        <p class="ws-copy">只拆一次：记下参考片首帧作为底帧，把后加的贴纸、文字、图片与特效层烘成透明快渲层。原片里的动物、人物、旧场景与旧界面会整帧换掉，不保留主体。一次性烘焙单条约 2 分钟起（CPU 独占；多模板并发会争用 CPU 而变慢）；就绪后每次换背景只做透明合成，约十几秒。</p>
+        <div class="ws-prep-actions">
+          <button id="wsPrepareBatchBtn" class="btn btn-primary" type="button">${ICON('scissors')}准备所选</button>
+          <button id="wsPrepareAllBtn" class="btn btn-ghost" type="button">准备全部待处理</button>
+        </div>
+        <div id="wsPrepStatus" class="ws-prep-status"></div>
+      </div>
+    </div>
+
+    <div class="ws-section-head">
+      <div><span class="ws-kicker">模板库</span><h3>参考模板 <small id="wsTplMetaCount" class="ws-count"></small></h3></div>
+      <div class="ws-filter-row">
+        <div class="ws-search-wrap">${ICON('file', 'ic-sm')}<input id="wsSearchInput" class="text-input ws-search" type="search" placeholder="搜索模板名称 / 文件名…" autocomplete="off"></div>
+        <select id="wsTplStatus" class="select ws-status-select" aria-label="按状态筛选模板">
+          <option value="">全部状态</option>
+          <option value="ready">已就绪</option>
+          <option value="extracting">拆层中</option>
+          <option value="queued">排队中</option>
+          <option value="pending">待准备</option>
+          <option value="failed">失败</option>
+        </select>
+        <label class="ws-check ws-check-pill"><input id="wsSortNew" type="checkbox"> 最新登记在前</label>
+        <button id="wsSelectReadyBtn" class="btn btn-ghost btn-sm" type="button">${ICON('check', 'ic-sm')}选中本页就绪</button>
+        <button id="wsClearSelBtn" class="btn btn-ghost btn-sm" type="button">清空已选</button>
+      </div>
+    </div>
+    <div id="wsTplEmpty" class="ws-empty hidden"></div>
+    <div id="wsTemplateGrid" class="ws-tpl-grid" aria-live="polite"></div>
+    <div class="ws-load-more-wrap"><button id="wsLoadMoreBtn" class="btn btn-ghost" type="button" hidden></button></div>
+  </section>
+
+  <!-- ============ 2. 换背景生成 ============ -->
+  <section class="${panelClass('generate')}" data-panel="generate" role="tabpanel">
+    <div class="ws-gen-layout">
+      <div class="ws-gen-main">
+        <div class="ws-card">
+          <div class="ws-card-head">
+            <div><span class="ws-kicker">01 · 选择模板</span><h3>要换背景的模板 <small id="wsSelTCount" class="ws-count"></small></h3></div>
+            <button id="wsToTemplatesBtn" class="btn btn-ghost btn-sm" type="button">${ICON('plus', 'ic-sm')}添加模板</button>
+          </div>
+          <div id="wsSelTemplateChips" class="ws-chips"></div>
+        </div>
+
+        <div class="ws-card">
+          <div class="ws-card-head">
+            <div><span class="ws-kicker">02 · 新背景</span><h3>替换成哪个场景 <small id="wsSelBCount" class="ws-count"></small></h3></div>
+            <label class="btn btn-ghost btn-sm ws-file-label">${ICON('upload', 'ic-sm')}上传背景<input id="wsBgFiles" type="file" accept="image/*,video/*" multiple hidden></label>
+          </div>
+          <div class="ws-inline-form">
+            <input id="wsBgPath" class="text-input" type="text" placeholder="本机图片 / 视频 / 文件夹路径（多行可批量）" autocomplete="off" spellcheck="false">
+            <button id="wsBgImportPathBtn" class="btn btn-ghost btn-sm" type="button">从路径添加</button>
+          </div>
+          <p class="ws-hint ws-hint-block">图片背景会做轻微缓推；视频背景按模板时长取帧。支持 jpg / png / webp / mp4 / mov / webm。</p>
+          <div id="wsBgGrid" class="ws-bg-grid" role="group" aria-label="背景素材"></div>
+        </div>
+      </div>
+
+      <aside class="ws-card ws-summary-card">
+        <div class="ws-card-head"><div><span class="ws-kicker">03 · 生成</span><h3>本次配方</h3></div></div>
+        <div id="wsGenSummary" class="ws-gen-summary"></div>
+        <label class="ws-field">
+          <span>背景缓推幅度 <b id="wsMotionLabel">3.5%</b></span>
+          <input id="wsMotionRange" class="ws-range" type="range" min="0" max="8" step="0.5" value="3.5" aria-label="背景缓推幅度百分比">
+          <small>只缓推新背景；原片主体不保留，仅迁移后续出现的贴纸、文字、图片与特效层（含弹出节奏）。</small>
+        </label>
+        <label class="ws-field">
+          <span>任务名称 <small class="ws-optional">可选</small></span>
+          <input id="wsGenTitle" class="text-input" type="text" placeholder="例如：狗狗 × 城市夜景 第一批" maxlength="60" autocomplete="off">
+        </label>
+        <button id="wsGenerateBtn" class="btn btn-primary btn-lg btn-block" type="button" disabled>${ICON('flame')}选择模板和背景后生成</button>
+        <div id="wsGenError" class="ws-gen-error hidden" role="status"></div>
+        <ul class="ws-note-list">
+          <li>${ICON('check', 'ic-sm')}<span>保留模板原声与节奏，成片做音频哈希校验</span></li>
+          <li>${ICON('check', 'ic-sm')}<span>输出竖屏 H.264 + AAC，MP4 可直接发布</span></li>
+          <li>${ICON('check', 'ic-sm')}<span>单个任务最多 <b id="wsMaxBatch">120</b> 条成片</span></li>
+        </ul>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ============ 3. 成片与任务 ============ -->
+  <section class="${panelClass('outputs')}" data-panel="outputs" role="tabpanel">
+    <div class="ws-card ws-jobs-card">
+      <div class="ws-card-head">
+        <div><span class="ws-kicker">后台队列</span><h3>生成任务 <small id="wsJobsCount" class="ws-count"></small></h3></div>
+        <span class="ws-hint">进度实时更新；完成的成片自动进入下方成片库。</span>
+      </div>
+      <div id="wsJobsList" class="ws-jobs-list" aria-live="polite"></div>
+    </div>
+
+    <div class="ws-section-head">
+      <div><span class="ws-kicker">成片库</span><h3>已生成的成片 <small id="wsOutputsCount" class="ws-count"></small></h3></div>
+      <span class="ws-hint">点击播放器预览；下载的 MP4 已做原声校验。</span>
+    </div>
+    <div id="wsOutputsEmpty" class="ws-empty hidden"></div>
+    <div id="wsOutputsGrid" class="ws-out-grid"></div>
+  </section>
+
+  <footer class="ws-foot">
+    <span>${ICON('shield', 'ic-sm')} 全部处理在本机完成 · 模板缓存与成片存放在 data/workshop/ · 源视频与背景原文件不会被修改</span>
+  </footer>
+
+  <div id="wsModal" class="ws-modal hidden" role="dialog" aria-modal="true" aria-label="模板分层预览">
+    <div class="ws-modal-backdrop" data-action="close-detail"></div>
+    <div id="wsModalBody" class="ws-modal-body"></div>
+  </div>
+</div>`;
+    syncTabUI();
+  }
+
+  function syncTabUI() {
+    $$('[data-ws-tab]', root).forEach((b) => {
+      const on = b.dataset.wsTab === S.tab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    $$('[data-panel]', root).forEach((p) => p.classList.toggle('hidden', p.dataset.panel !== S.tab));
+  }
+
+  function setTab(tab) {
+    if (!['templates', 'generate', 'outputs'].includes(tab)) return;
+    S.tab = tab;
+    syncTabUI();
+    const main = document.getElementById('main');
+    if (main) main.scrollTop = 0;
+    if (tab === 'generate') renderGenerate(true);
+    if (tab === 'outputs') { renderJobs(true); renderOutputs(true); }
+    schedulePoll();
+  }
+
+  // ------------------------------------------------------------ loading / polling
+  async function loadAll() {
+    if (S.inFlight) { S.refreshAgain = true; return; }
+    if (!root || !$('#workshopRoot')) return;
+    S.inFlight = true;
+    try {
+      const q = new URLSearchParams();
+      q.set('limit', String(S.limit));
+      q.set('offset', '0');
+      if (S.search) q.set('q', S.search);
+      if (S.tplStatus) q.set('status', S.tplStatus);
+      if (S.sortNew) q.set('sort', 'new');
+      const parts = [
+        api('/api/workshop/overview'),
+        api('/api/workshop/templates?' + q.toString()),
+      ];
+      const hasSel = S.selT.size > 0;
+      if (hasSel) parts.push(api('/api/workshop/templates?limit=0&ids=' + encodeURIComponent([...S.selT].join(','))));
+      parts.push(api('/api/workshop/backgrounds'));
+      parts.push(api('/api/workshop/jobs?limit=30'));
+      parts.push(api('/api/workshop/outputs?limit=100'));
+
+      const res = await Promise.all(parts);
+      if (!root || !$('#workshopRoot')) return;
+      let i = 0;
+      const ov = res[i++];
+      const page = res[i++];
+      const selRes = hasSel ? res[i++] : null;
+      const bgRes = res[i++];
+      const jobsRes = res[i++];
+      const outsRes = res[i++];
+
+      const first = !S.overview;
+      const oldJobs = S.jobs;
+      S.overview = ov || {};
+      S.templates = Array.isArray(page.items) ? page.items : [];
+      S.tplTotal = Number(page.total != null ? page.total : S.templates.length) || 0;
+      for (const t of S.templates) S.tMap.set(t.id, t);
+      if (selRes && Array.isArray(selRes.items)) for (const t of selRes.items) S.tMap.set(t.id, t);
+      S.bgs = Array.isArray(bgRes.items) ? bgRes.items : [];
+      const newJobs = Array.isArray(jobsRes.items) ? jobsRes.items : [];
+      S.outputs = Array.isArray(outsRes.items) ? outsRes.items : [];
+
+      if (first) {
+        const m = Number(S.overview.default_motion != null ? S.overview.default_motion : 0.035);
+        S.motion = Math.round(m * 1000) / 10;
+        const range = $('#wsMotionRange');
+        if (range) range.value = String(S.motion);
+        const label = $('#wsMotionLabel');
+        if (label) label.textContent = Number(S.motion).toFixed(1) + '%';
+      }
+
+      // 清理已失效的选择
+      for (const id of [...S.selT]) if (!S.tMap.has(id)) S.selT.delete(id);
+      const bSet = new Set(S.bgs.map((b) => b.id));
+      for (const id of [...S.selB]) if (!bSet.has(id)) S.selB.delete(id);
+
+      notifyJobChanges(oldJobs, newJobs);
+      S.jobs = newJobs;
+      setOffline('');
+      renderAll();
+    } catch (e) {
+      const msg = e && e.message ? e.message : String(e);
+      setOffline(msg);
+    } finally {
+      S.inFlight = false;
+      schedulePoll();
+      if (S.refreshAgain) {
+        S.refreshAgain = false;
+        setTimeout(loadAll, 0);
+      }
+    }
+  }
+
+  function isBusy() {
+    if (!S.overview) return false;
+    const by = S.overview.templates_by_status || {};
+    if ((by.queued || 0) + (by.extracting || 0) > 0) return true;
+    if ((S.overview.running_jobs || 0) > 0) return true;
+    if (S.jobs.some((j) => j.status === 'queued' || j.status === 'running')) return true;
+    if (S.templates.some((t) => t.status === 'queued' || t.status === 'extracting')) return true;
+    return false;
+  }
+
+  function schedulePoll() {
+    if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
+    if (!root || S.hidden || !$('#workshopRoot')) return;
+    const delay = isBusy() ? 1100 : 6500;
+    S.pollTimer = setTimeout(async () => {
+      S.pollTimer = null;
+      await loadAll();
+    }, delay);
+  }
+
+  function notifyJobChanges(oldJobs, newJobs) {
+    if (!S.jobsInit) { S.jobsInit = true; return; }
+    const oldMap = new Map((oldJobs || []).map((j) => [j.id, j]));
+    for (const j of newJobs) {
+      const prev = oldMap.get(j.id);
+      if (!prev) continue;
+      if ((prev.status === 'queued' || prev.status === 'running') && j.status !== prev.status) {
+        if (j.status === 'done') toast(`「${j.title || '未命名任务'}」生成完成：${j.done} 条成片已入成片库`, 'ok', 5000);
+        else if (j.status === 'partial') toast(`「${j.title || '未命名任务'}」完成 ${j.done} 条，失败 ${j.failed} 条；失败原因见任务列表`, 'err', 6500);
+        else if (j.status === 'failed') toast(`「${j.title || '未命名任务'}」生成失败，展开任务查看原因`, 'err', 6500);
+      }
+    }
+  }
+
+  function setOffline(msg) {
+    const el = $('#wsOffline');
+    if (!el) return;
+    if (!msg) { el.classList.add('hidden'); el.textContent = ''; return; }
+    el.classList.remove('hidden');
+    el.innerHTML = `${ICON('warn', 'ic-sm')} 本地服务连接失败：${esc(msg)}。将自动重试…`;
+  }
+
+  // ------------------------------------------------------------ rendering root
+  function renderAll() {
+    if (!root || !$('#workshopRoot')) return;
+    renderTop();
+    renderTemplates(false);
+    renderBackgrounds(false);
+    renderGenerate(false);
+    renderJobs(false);
+    renderOutputs(false);
+    if (S.detail) renderDetail();
+  }
+
+  function renderTop() {
+    const ov = S.overview || {};
+    const by = ov.templates_by_status || {};
+    const ready = by.ready || 0;
+    const total = ov.templates != null ? ov.templates : S.tMap.size;
+    const running = ov.running_jobs || 0;
+    const outs = ov.outputs != null ? ov.outputs : S.outputs.length;
+    const stats = $('#wsOverviewStats');
+    if (stats) {
+      stats.innerHTML = `
+        <div class="ws-stat"><span class="ws-stat-ic orange">${ICON('layers', 'ic-sm')}</span><div><b>${ready}<small> / ${total}</small></b><span>就绪模板</span></div></div>
+        <div class="ws-stat"><span class="ws-stat-ic green">${ICON('image', 'ic-sm')}</span><div><b>${S.bgs.length}</b><span>背景素材</span></div></div>
+        <div class="ws-stat"><span class="ws-stat-ic violet">${ICON('flame', 'ic-sm')}</span><div><b>${running}</b><span>正在生成</span></div></div>
+        <div class="ws-stat"><span class="ws-stat-ic pink">${ICON('film', 'ic-sm')}</span><div><b>${outs}</b><span>已出成片</span></div></div>`;
+    }
+    const ct = $('#wsTabCountTemplates');
+    if (ct) ct.textContent = String(total);
+    const cg = $('#wsTabCountGenerate');
+    if (cg) {
+      const rt = readySelectedIds().length, bc = selectedBgCount();
+      if (rt > 0 && bc > 0) { cg.textContent = `${rt}×${bc}`; cg.classList.remove('hidden'); }
+      else { cg.textContent = ''; cg.classList.add('hidden'); }
+    }
+    const co = $('#wsTabCountOutputs');
+    if (co) co.innerHTML = `${outs}${running > 0 ? ' <i class="ws-live-dot" title="有任务正在生成"></i>' : ''}`;
+  }
+
+  // ------------------------------------------------------------ templates
+  function prepCandidates() {
+    return [...S.selT].filter((id) => {
+      const t = S.tMap.get(id);
+      return t && t.status !== 'ready' && t.status !== 'queued' && t.status !== 'extracting' && t.source_exists !== false;
+    });
+  }
+
+  function renderPrepStatus() {
+    const ov = S.overview || {};
+    const by = ov.templates_by_status || {};
+    const st = $('#wsPrepStatus');
+    if (st) {
+      const bits = [];
+      if (by.extracting) bits.push(`<b class="orange">${by.extracting}</b> 拆层中`);
+      if (by.queued) bits.push(`<b class="violet">${by.queued}</b> 排队`);
+      bits.push(`<b class="green">${by.ready || 0}</b> 就绪`);
+      if (by.pending) bits.push(`<b>${by.pending}</b> 待准备`);
+      if (by.failed) bits.push(`<b class="pink">${by.failed}</b> 失败`);
+      const extra = by.pending > 20 ? ' · 全量准备较耗时，可分批进行' : '';
+      st.innerHTML = `<div class="ws-prep-line">${bits.join('<i>·</i>')}</div><div class="ws-hint">${extra ? extra.replace(/^ · /, '') : `并发 ${ov.prep_concurrency || 2} · 拆层结果缓存后无需重复计算`}</div>`;
+    }
+    const b1 = $('#wsPrepareBatchBtn');
+    if (b1) {
+      const n = prepCandidates().length;
+      b1.disabled = n === 0;
+      b1.innerHTML = n ? `${ICON('scissors')}准备所选（${n}）` : `${ICON('scissors')}准备所选`;
+    }
+    const b2 = $('#wsPrepareAllBtn');
+    if (b2) {
+      const n = (by.pending || 0) + (by.failed || 0);
+      b2.disabled = n === 0;
+      b2.textContent = n ? `准备全部待处理（${n}）` : '准备全部待处理';
+    }
+  }
+
+  function templateCard(t) {
+    const ready = t.status === 'ready';
+    const active = t.status === 'extracting' || t.status === 'queued';
+    const sm = TPL_STATUS[t.status] || ['未知', 'badge-muted'];
+    const selected = S.selT.has(t.id);
+    const pct = Math.max(0, Math.min(100, Number(t.progress) || 0));
+    const missing = t.source_exists === false;
+    const canPrep = !ready && !active && !missing;
+    const canDel = !active;
+    const sub = ready
+      ? `${t.width || '—'}×${t.height || '—'} · ${t.fps ? Math.round(Number(t.fps)) + 'fps' : '—'} · ${t.has_audio ? '含原声' : '无音轨'}`
+      : esc(t.filename || '');
+    return `<article class="ws-card ws-template-card${selected ? ' selected' : ''}${ready ? ' ready' : ''}" data-tid="${esc(t.id)}">
+      <div class="ws-tpl-thumb">
+        ${ready && t.thumb_url
+          ? `<img src="${esc(t.thumb_url)}" alt="${esc(t.name)} 预览" loading="lazy">`
+          : `<div class="ws-tpl-placeholder">${ICON(active ? 'scissors' : 'film', 'ic-lg')}<span>${active ? '正在拆层…' : (missing ? '源文件不在原路径' : '等待准备')}</span></div>`}
+        <label class="ws-card-check" title="选择模板"><input type="checkbox" data-action="select" data-tid="${esc(t.id)}" ${selected ? 'checked' : ''} aria-label="选择模板 ${esc(t.name)}"></label>
+        <span class="ws-status-badge ${sm[1]}">${active ? '<i class="pulse"></i>' : ''}${sm[0]}${active ? ` ${Math.round(pct)}%` : ''}</span>
+        ${ready && t.duration ? `<span class="ws-duration">${fmtDur(t.duration)}</span>` : ''}
+        ${selected ? `<span class="ws-selected-mark">${ICON('check', 'ic-sm')}已选</span>` : ''}
+      </div>
+      <div class="ws-tpl-body">
+        <h4 title="${esc(t.name)}">${esc(t.name)}</h4>
+        <div class="ws-tpl-sub">${sub}${missing && ready ? ' · <span class="ws-warn-text">源文件丢失</span>' : ''}</div>
+        ${active ? `<div class="ws-progress"><i style="width:${pct}%"></i></div><div class="ws-tpl-stage">${esc(t.stage || '准备中…')}</div>` : ''}
+        ${t.status === 'failed' ? `<div class="ws-tpl-error" title="${esc(t.error || '')}">${esc(t.error || '准备失败')}</div>` : ''}
+        ${ready ? `<div class="ws-tpl-facts"><span>${ICON('scissors', 'ic-sm')}首帧就绪</span><span>拆层 ${fmtSec(t.matte_seconds)}</span>${t.pack_ready ? `<span title="已烘成预制透明层，换背景时不再逐帧抠像">${ICON('check', 'ic-sm')}快渲就绪</span>` : '<span title="尚未烘焙预制层，生成时逐帧实时抠像">实时抠像</span>'}</div>` : ''}
+        <div class="ws-card-actions">
+          ${ready
+            ? `<button class="btn btn-primary btn-sm" data-action="quick-generate" data-tid="${esc(t.id)}" type="button" ${missing ? 'disabled' : ''}>${ICON('wand', 'ic-sm')}换背景</button>
+               <button class="btn btn-ghost btn-sm" data-action="detail" data-tid="${esc(t.id)}" type="button">${ICON('layers', 'ic-sm')}看模板</button>`
+            : canPrep
+              ? `<button class="btn btn-ghost btn-sm" data-action="prepare" data-tid="${esc(t.id)}" type="button">${ICON('scissors', 'ic-sm')}${t.status === 'failed' ? '重试准备' : '准备模板'}</button>`
+              : `<button class="btn btn-ghost btn-sm" type="button" disabled><span class="spin"></span>${t.status === 'queued' ? '排队中' : '拆层中'}</button>`}
+          ${canDel ? `<button class="btn btn-ghost btn-sm btn-icon ws-icon-btn" data-action="delete-template" data-tid="${esc(t.id)}" type="button" title="删除模板" aria-label="删除模板 ${esc(t.name)}">${ICON('trash', 'ic-sm')}</button>` : ''}
+        </div>
+      </div>
+    </article>`;
+  }
+
+  function renderTemplates(force = false) {
+    const sig = JSON.stringify([S.templates, [...S.selT], S.tplTotal, S.limit, S.search, S.tplStatus, S.sortNew]);
+    if (!force && S.sig.tpl === sig) { renderPrepStatus(); return; }
+    S.sig.tpl = sig;
+    const grid = $('#wsTemplateGrid');
+    const empty = $('#wsTplEmpty');
+    const more = $('#wsLoadMoreBtn');
+    const meta = $('#wsTplMetaCount');
+    if (!grid) return;
+    if (meta) {
+      const shown = S.templates.length;
+      meta.textContent = S.tplTotal > 0 ? `显示 ${shown} / 共 ${S.tplTotal} 条` : '';
+    }
+    if (!S.templates.length) {
+      grid.innerHTML = '';
+      if (empty) {
+        empty.classList.remove('hidden');
+        const ovTotal = S.overview && S.overview.templates != null ? S.overview.templates : 0;
+        if (!ovTotal && !S.search && !S.tplStatus) {
+          empty.innerHTML = `<div class="ws-empty-inner"><span class="ws-empty-ic">${ICON('film', 'ic-lg')}</span><b>模板库还是空的</b><p>在上方粘贴参考短视频文件夹路径，或直接上传视频；也可以一键载入预置的 6 个样例模板。</p><button class="btn btn-ghost btn-sm" type="button" data-action="load-demos">${ICON('spark', 'ic-sm')}检查预置样例</button></div>`;
+        } else {
+          empty.innerHTML = `<div class="ws-empty-inner"><span class="ws-empty-ic">${ICON('file', 'ic-lg')}</span><b>没有符合条件的模板</b><p>换个关键词或状态筛选试试；也可以清空筛选查看全部模板。</p><button class="btn btn-ghost btn-sm" type="button" data-action="clear-template-filter">清空筛选</button></div>`;
+        }
+      }
+      if (more) more.hidden = true;
+    } else {
+      if (empty) empty.classList.add('hidden');
+      grid.innerHTML = S.templates.map(templateCard).join('');
+      if (more) {
+        const left = Math.max(0, S.tplTotal - S.templates.length);
+        more.hidden = left <= 0;
+        more.innerHTML = left > 0 ? `${ICON('chev', 'ic-sm')}加载更多（还有 ${left} 条）` : '';
+      }
+    }
+    renderPrepStatus();
+  }
+
+  function toggleTemplate(tid, force) {
+    const next = force === undefined ? !S.selT.has(tid) : !!force;
+    if (next) S.selT.add(tid); else S.selT.delete(tid);
+    S.genError = '';
+    renderTop();
+    renderTemplates(true);
+    renderGenerate(true);
+  }
+
+  function quickGenerate(tid) {
+    const t = S.tMap.get(tid);
+    if (!t || t.status !== 'ready' || t.source_exists === false) {
+      toast('模板尚未就绪或源视频不在原路径', 'info');
+      return;
+    }
+    S.selT = new Set([tid]);
+    if (selectedBgIds().length === 0) {
+      const first = S.bgs.find((b) => b.exists !== false);
+      if (first) S.selB.add(first.id);
+    }
+    S.genError = '';
+    setTab('generate');
+    renderTemplates(true);
+    renderBackgrounds(true);
+    renderTop();
+  }
+
+  function openDetail(tid) {
+    const t = S.tMap.get(tid);
+    if (!t || t.status !== 'ready') { toast('模板尚未就绪，暂时没有预览', 'info'); return; }
+    S.detail = { tid, view: 'clean' };
+    renderDetail();
+    const modal = $('#wsModal');
+    if (modal) {
+      modal.classList.remove('hidden');
+      setTimeout(() => {
+        const btn = modal.querySelector('.ws-modal-close');
+        if (btn) btn.focus();
+      }, 30);
+    }
+  }
+
+  function closeDetail() {
+    S.detail = null;
+    const modal = $('#wsModal');
+    if (modal) modal.classList.add('hidden');
+  }
+
+  function renderDetail() {
+    const modal = $('#wsModal');
+    const body = $('#wsModalBody');
+    if (!modal || !body) return;
+    if (!S.detail) { modal.classList.add('hidden'); return; }
+    const t = S.tMap.get(S.detail.tid);
+    if (!t || t.status !== 'ready') { closeDetail(); return; }
+    const view = S.detail.view || 'clean';
+    let media = '';
+    if (view === 'source') {
+      media = `<video src="${esc(t.source_url)}" controls autoplay playsinline poster="${esc(t.thumb_url || '')}"></video>`;
+    } else if (view === 'matte') {
+      media = `<img src="${esc(t.matte_url)}" alt="主体轮廓分析预览：不参与换背景渲染">`;
+    } else {
+      media = `<img src="${esc(t.clean_url)}" alt="模板首帧（整帧换底的参考底帧）">`;
+    }
+    const desc = view === 'matte'
+      ? '白色 = 首帧被识别为前景的区域，黑色 = 背景；此蒙版仅用于拆解分析与素材参考，换背景渲染改为整帧换底，不使用这张蒙版。'
+      : view === 'source'
+        ? '原始参考短视频（只读预览，不会修改源文件）。贴纸弹出、文字、特效节奏与原声均以这条为准。'
+        : '模板第 0 帧原画，仅作为帧差与叠加层迁移的参考底帧；成片时旧画面与其中的主体会被整帧替换为新背景，不会保留。';
+    body.innerHTML = `<div class="ws-modal-card">
+      <div class="ws-modal-head">
+        <div><span class="ws-kicker">模板参考预览</span><h3>${esc(t.name)}</h3></div>
+        <button class="ws-modal-close" type="button" data-action="close-detail" aria-label="关闭预览">${ICON('x')}</button>
+      </div>
+      <div class="ws-detail-tabs" role="tablist">
+        <button type="button" data-detail-view="clean" class="${view === 'clean' ? 'active' : ''}">${ICON('layers', 'ic-sm')}首帧参考</button>
+        <button type="button" data-detail-view="matte" class="${view === 'matte' ? 'active' : ''}">${ICON('scissors', 'ic-sm')}主体轮廓（分析）</button>
+        <button type="button" data-detail-view="source" class="${view === 'source' ? 'active' : ''}">${ICON('play', 'ic-sm')}原视频</button>
+      </div>
+      <div class="ws-detail-media ${view === 'matte' ? 'matte' : ''}">${media}</div>
+      <p class="ws-detail-desc">${desc}</p>
+      <div class="ws-detail-meta">
+        <span>${t.width || '—'}×${t.height || '—'}</span><i>·</i><span>${fmtDur(t.duration)}</span><i>·</i>
+        <span>首帧主体分析 ${fmtPct(t.subject_area_pct)}</span><i>·</i><span>准备 ${fmtSec(t.matte_seconds)}</span><i>·</i>
+        <span>${t.has_audio ? '保留原声' : '无音轨'}</span>
+      </div>
+    </div>`;
+  }
+
+  // ------------------------------------------------------------ backgrounds
+  function renderBackgrounds(force = false) {
+    const sig = JSON.stringify([S.bgs.map((b) => [b.id, b.name, b.thumb_url, b.exists, b.kind, b.builtin]), [...S.selB]]);
+    if (!force && S.sig.bg === sig) return;
+    S.sig.bg = sig;
+    const grid = $('#wsBgGrid');
+    const cnt = $('#wsSelBCount');
+    if (cnt) cnt.textContent = S.bgs.length ? `已选 ${selectedBgCount()} / 共 ${S.bgs.length}` : '';
+    if (!grid) return;
+    if (!S.bgs.length) {
+      grid.innerHTML = `<div class="ws-bg-empty ws-hint">还没有背景素材。点右上角「上传背景」或粘贴本机路径添加一张。</div>`;
+      return;
+    }
+    grid.innerHTML = S.bgs.map((b) => {
+      const sel = S.selB.has(b.id) && b.exists !== false;
+      const missing = b.exists === false;
+      return `<article class="ws-bg-card${sel ? ' selected' : ''}${missing ? ' missing' : ''}" data-bid="${esc(b.id)}" tabindex="0" role="checkbox" aria-checked="${sel}" aria-label="背景 ${esc(b.name)}">
+        <div class="ws-bg-thumb">
+          ${b.thumb_url ? `<img src="${esc(b.thumb_url)}" alt="" loading="lazy">` : `<div class="ws-bg-placeholder">${ICON('image', 'ic-lg')}</div>`}
+          <span class="ws-bg-check">${ICON('check', 'ic-sm')}</span>
+          ${b.kind === 'video' ? '<span class="ws-bg-kind">视频</span>' : ''}
+          ${missing ? '<span class="ws-bg-missing">文件丢失</span>' : ''}
+          ${!b.builtin ? `<button class="ws-bg-del" type="button" data-action="delete-bg" data-bid="${esc(b.id)}" title="删除背景" aria-label="删除背景 ${esc(b.name)}">${ICON('x', 'ic-sm')}</button>` : ''}
+        </div>
+        <div class="ws-bg-name" title="${esc(b.name)}">${esc(b.name)}</div>
+      </article>`;
+    }).join('');
+  }
+
+  function toggleBg(bid) {
+    const b = S.bgs.find((x) => x.id === bid);
+    if (!b) return;
+    if (b.exists === false) { toast('这个背景文件已不在原路径，请重新添加', 'info'); return; }
+    if (S.selB.has(bid)) S.selB.delete(bid); else S.selB.add(bid);
+    S.genError = '';
+    renderTop();
+    renderBackgrounds(true);
+    renderGenerate(true);
+  }
+
+  // ------------------------------------------------------------ generate
+  function estimateText(combos) {
+    if (!combos) return '—';
+    const concurrency = Number(S.overview && S.overview.gen_concurrency ? S.overview.gen_concurrency : 3);
+    // 按历史已完成条目的真实中位耗时估算；没有历史时用预制快渲层 CPU 实测基准（约 15 秒/条）。
+    // 渲染是逐帧重编码，任务是每批并发 concurrency 条，因此按轮次计算更诚实。
+    const doneElapsed = (S.outputs || []).map((o) => Number(o.elapsed)).filter((v) => Number.isFinite(v) && v > 0).sort((a, b) => a - b);
+    let perItem = 15;
+    if (doneElapsed.length) {
+      const mid = Math.floor(doneElapsed.length / 2);
+      perItem = doneElapsed.length % 2 ? doneElapsed[mid] : (doneElapsed[mid - 1] + doneElapsed[mid]) / 2;
+      perItem = Math.min(180, Math.max(12, perItem));
+    }
+    const waves = Math.ceil(combos / Math.max(1, concurrency));
+    const sec = waves * perItem;
+    if (sec < 60) return `约 ${Math.max(5, Math.ceil(sec))} 秒`;
+    return `约 ${(sec / 60).toFixed(1)} 分钟`;
+  }
+
+  function renderGenerate(force = false) {
+    const readyIds = readySelectedIds();
+    const bgIds = selectedBgIds();
+    const selTState = [...S.selT].map((id) => {
+      const t = S.tMap.get(id);
+      return [id, t ? t.name : '', t ? t.status : 'missing', t ? t.thumb_url : '', t ? t.source_exists : false];
+    });
+    const sig = JSON.stringify([
+      readyIds, bgIds, selTState,
+      S.bgs.map((b) => [b.id, b.name, b.exists]),
+      S.busyGen, S.overview && S.overview.max_batch_items, S.genError,
+    ]);
+    if (!force && S.sig.gen === sig) return;
+    S.sig.gen = sig;
+
+    const chips = $('#wsSelTemplateChips');
+    const count = $('#wsSelTCount');
+    if (chips) {
+      if (!S.selT.size) {
+        chips.innerHTML = `<div class="ws-inline-empty">还没选模板。<button class="ws-link" type="button" data-action="goto-templates">去模板库挑一个 →</button></div>`;
+      } else {
+        chips.innerHTML = [...S.selT].map((id) => {
+          const t = S.tMap.get(id);
+          const ready = t && t.status === 'ready';
+          const sm = t ? (TPL_STATUS[t.status] || ['未知', 'badge-muted']) : ['已删除', 'badge-muted'];
+          return `<div class="ws-chip${ready ? '' : ' pending'}">
+            ${t && ready && t.thumb_url ? `<img src="${esc(t.thumb_url)}" alt="">` : `<span class="ws-chip-ph">${ICON('film', 'ic-sm')}</span>`}
+            <div class="ws-chip-txt"><b title="${esc(t ? t.name : id)}">${esc(t ? t.name : id)}</b><span>${sm[0]}</span></div>
+            <button type="button" data-remove-template="${esc(id)}" aria-label="移除模板 ${esc(t ? t.name : id)}">${ICON('x', 'ic-sm')}</button>
+          </div>`;
+        }).join('');
+      }
+    }
+    if (count) count.textContent = S.selT.size ? `已选 ${S.selT.size} 条 · 就绪 ${readyIds.length} 条` : '';
+
+    const combos = readyIds.length * bgIds.length;
+    const maxBatch = Number(S.overview && S.overview.max_batch_items ? S.overview.max_batch_items : 120);
+    const sum = $('#wsGenSummary');
+    if (sum) {
+      sum.innerHTML = `<div class="ws-formula">
+          <div><b>${readyIds.length}</b><span>就绪模板</span></div><i>×</i>
+          <div><b>${bgIds.length}</b><span>新背景</span></div><i>=</i>
+          <div class="ws-formula-total"><b>${combos}</b><span>条成片</span></div>
+        </div>
+        <div class="ws-sum-row"><span>输出规格</span><b>跟随模板竖屏</b></div>
+        <div class="ws-sum-row"><span>原声音轨</span><b>保留并校验</b></div>
+        <div class="ws-sum-row"><span>预计耗时</span><b>${estimateText(combos)}</b></div>`;
+    }
+    const maxEl = $('#wsMaxBatch');
+    if (maxEl) maxEl.textContent = String(maxBatch);
+
+    let baseMsg = '';
+    if (combos > maxBatch) baseMsg = `本次 ${combos} 条超过单批上限 ${maxBatch} 条，请减少已选模板或背景。`;
+    else if (!readyIds.length && S.selT.size) baseMsg = '所选模板还没准备好，请先到模板库完成拆层。';
+    else if (!readyIds.length) baseMsg = '还没选已就绪模板，先去模板库选一条。';
+    else if (!bgIds.length) baseMsg = '再选至少 1 个新背景，就可以生成。';
+    else if (S.selT.size > readyIds.length) baseMsg = `有 ${S.selT.size - readyIds.length} 条已选模板未就绪或源文件丢失，将只生成就绪的 ${readyIds.length} 条。`;
+    const msg = baseMsg || S.genError;
+    const err = $('#wsGenError');
+    if (err) {
+      if (msg) {
+        err.textContent = msg;
+        err.classList.remove('hidden');
+        err.classList.toggle('warn', !!(baseMsg && combos > 0 && combos <= maxBatch));
+      } else {
+        err.classList.add('hidden');
+      }
+    }
+    const btn = $('#wsGenerateBtn');
+    if (btn) {
+      btn.disabled = combos < 1 || combos > maxBatch || !!S.busyGen;
+      btn.innerHTML = S.busyGen
+        ? `<span class="spin"></span>正在提交任务…`
+        : `${ICON('flame')}${combos > 0 && combos <= maxBatch ? `批量生成 ${combos} 条成片` : '选择模板和背景后生成'}`;
+    }
+  }
+
+  async function generateNow() {
+    if (S.busyGen) return;
+    const tids = readySelectedIds();
+    const bids = selectedBgIds();
+    const maxBatch = Number(S.overview && S.overview.max_batch_items ? S.overview.max_batch_items : 120);
+    if (!tids.length || !bids.length || tids.length * bids.length > maxBatch) return;
+    S.busyGen = true;
+    S.genError = '';
+    renderGenerate(true);
+    try {
+      const titleEl = $('#wsGenTitle');
+      const title = titleEl ? titleEl.value.trim() : '';
+      const motion = Math.round(Number(S.motion) * 10) / 1000;
+      await api('/api/workshop/generate', { method: 'POST', body: { template_ids: tids, background_ids: bids, motion, title } });
+      toast(`已提交生成任务：${tids.length} × ${bids.length} = ${tids.length * bids.length} 条成片`, 'ok');
+      if (titleEl) titleEl.value = '';
+      S.busyGen = false;
+      await loadAll();
+      setTab('outputs');
+    } catch (e) {
+      S.busyGen = false;
+      S.genError = '提交失败：' + (e.message || String(e));
+      toast(S.genError, 'err', 7000);
+      renderGenerate(true);
+    }
+  }
+
+  // ------------------------------------------------------------ jobs
+  function jobItemRow(it) {
+    const label = ITEM_STATUS[it.status] || it.status || '';
+    let detail = '';
+    if (it.status === 'failed') {
+      detail = `<span class="ws-ji-err" title="${esc(it.error || '')}">${esc(it.error || '渲染失败')}</span>`;
+    } else if (it.status === 'running') {
+      const p = Math.max(0, Math.min(100, Number(it.progress) || 0));
+      detail = `<span class="ws-ji-progress" title="${esc(it.stage || '')}"><i style="width:${p}%"></i></span><span class="ws-ji-pct">${Math.round(p)}%</span>`;
+    } else {
+      detail = `<span class="ws-ji-state">${esc(it.stage || label)}</span>`;
+    }
+    return `<div class="ws-job-item ${it.status}">
+      <span class="ws-ji-dot"></span>
+      <span class="ws-ji-name" title="${esc((it.template_name || '') + ' → ' + (it.background_name || ''))}">${esc(it.template_name || '模板')} → ${esc(it.background_name || '背景')}</span>
+      ${detail}
+    </div>`;
+  }
+
+  function jobCard(j) {
+    const sm = JOB_STATUS[j.status] || ['未知', 'badge-muted'];
+    const total = Number(j.total) || (j.items ? j.items.length : 0);
+    const done = Number(j.done) || 0;
+    const failed = Number(j.failed) || 0;
+    const pct = j.status === 'done' ? 100 : Math.max(0, Math.min(100, Number(j.progress) || 0));
+    const items = Array.isArray(j.items) ? j.items : [];
+    const active = j.status === 'queued' || j.status === 'running';
+    let picks = [];
+    const runningItems = items.filter((it) => it.status === 'running');
+    const pendingItems = items.filter((it) => it.status === 'pending');
+    const failedItems = items.filter((it) => it.status === 'failed');
+    const doneItems = items.filter((it) => it.status === 'done');
+    if (active) {
+      picks = runningItems.slice(0, 6);
+      picks = picks.concat(pendingItems.slice(0, Math.max(0, 5 - picks.length)));
+      if (picks.length < 10) picks = picks.concat(failedItems.slice(0, 10 - picks.length));
+      if (!picks.length && doneItems.length) picks = doneItems.slice(-3);
+    } else if (failedItems.length) {
+      picks = failedItems.slice(0, 10);
+    }
+    const pickSet = new Set(picks.map((it) => it.idx));
+    const hiddenPending = pendingItems.filter((it) => !pickSet.has(it.idx)).length;
+    const hiddenFailed = failedItems.filter((it) => !pickSet.has(it.idx)).length;
+    const moreBits = [];
+    if (hiddenPending) moreBits.push(`${hiddenPending} 条排队中`);
+    if (hiddenFailed) moreBits.push(`${hiddenFailed} 条失败未展开`);
+    const statusLabel = j.status === 'partial' || j.status === 'failed'
+      ? `<span class="ws-ji-err">失败项详见展开行</span>`
+      : '';
+    return `<article class="ws-job-card ${esc(j.status)}" data-jid="${esc(j.id)}">
+      <div class="ws-job-head">
+        <div class="ws-job-title-wrap">
+          <div class="ws-job-title"><span class="ws-job-name">${esc(j.title || '未命名任务')}</span><span class="badge ${sm[1]}">${active ? '<i class="pulse"></i>' : ''}${sm[0]}</span></div>
+          <div class="ws-job-meta">${fmtTime(j.created_at)} · 完成 ${done}/${total}${failed ? ` · 失败 ${failed}` : ''} · 背景缓推 ${(Number(j.motion || 0) * 100).toFixed(1)}%</div>
+        </div>
+        <div class="ws-job-side">
+          <span class="ws-job-pct">${pct.toFixed(0)}%</span>
+          ${!active ? `<button class="btn btn-ghost btn-sm btn-icon ws-icon-btn" type="button" data-action="delete-job" data-jid="${esc(j.id)}" title="删除任务及成片" aria-label="删除任务 ${esc(j.title || '')}">${ICON('trash', 'ic-sm')}</button>` : ''}
+        </div>
+      </div>
+      <div class="ws-progress ws-job-progress"><i style="width:${pct}%"></i></div>
+      ${(active && items.length <= 4 && doneItems.length) ? `<div class="ws-job-summary">${ICON('check', 'ic-sm')}${doneItems.length} 条已完成，成片已进入成片库</div>` : ''}
+      ${picks.length ? `<div class="ws-job-items">${picks.map(jobItemRow).join('')}</div>` : (j.status === 'done' ? `<div class="ws-job-summary">${ICON('check', 'ic-sm')}${done} 条成片已完成，可在下方成片库预览下载</div>` : '')}
+      ${moreBits.length ? `<div class="ws-job-more">另有 ${moreBits.join('、')}</div>` : ''}
+    </article>`;
+  }
+
+  function renderJobs(force = false) {
+    const sig = JSON.stringify([S.jobs, S.tab]);
+    if (!force && S.sig.jobs === sig) return;
+    S.sig.jobs = sig;
+    const box = $('#wsJobsList');
+    const count = $('#wsJobsCount');
+    if (count) count.textContent = S.jobs.length ? `${S.jobs.length} 个任务` : '';
+    if (!box) return;
+    if (!S.jobs.length) {
+      box.innerHTML = `<div class="ws-jobs-empty"><span class="ws-empty-ic">${ICON('flame', 'ic-lg')}</span><b>还没有生成任务</b><p>到「换背景生成」勾选模板和新背景，提交后进度会实时显示在这里。</p><button class="btn btn-ghost btn-sm" type="button" data-action="goto-generate">去配一个背景</button></div>`;
+      return;
+    }
+    box.innerHTML = S.jobs.map(jobCard).join('');
+  }
+
+  // ------------------------------------------------------------ outputs
+  function outputCard(it) {
+    const matting = it.matting_mode === 'baked_pack'
+      ? '<span class="badge badge-green" title="本片由模板预制透明层直接合成，跳过逐帧抠像；画面与实时 BGM 渲染一致">预制快渲</span>'
+      : it.matting_mode === 'background_matting'
+      ? '<span class="badge badge-green" title="本片使用 BackgroundMattingV2-HD 背景引导抠像 + 清晰叠加层回贴">智能抠像</span>'
+      : it.matting_mode === 'classic_fallback'
+        ? `<span class="badge badge-pink" title="抠像模型未生效，已回退经典算法：${esc(it.matting_error || '未知原因')}">兼容回退</span>`
+        : '';
+    const audio = it.audio_ok === true
+      ? '<span class="badge badge-green">原声校验一致</span>'
+      : it.audio_ok === false
+        ? '<span class="badge badge-pink" title="成片音轨哈希与模板不一致">音频校验异常</span>'
+        : '<span class="badge badge-muted">保留原声</span>';
+    const vp = it.output_url || '';
+    const poster = it.poster_url || '';
+    const dl = it.download_url || it.output_url || '';
+    return `<article class="ws-card ws-output-card">
+      <div class="ws-out-video">
+        <video controls preload="none" playsinline${poster ? ` poster="${esc(poster)}"` : ''} src="${esc(vp)}" aria-label="成片预览：${esc((it.template_name || '') + ' → ' + (it.background_name || ''))}"></video>
+        <span class="ws-out-format">MP4 · 竖屏</span>
+      </div>
+      <div class="ws-out-body">
+        <h4>${esc(it.template_name || '模板')} <span class="ws-out-arrow">→</span> ${esc(it.background_name || '背景')}</h4>
+        <p class="ws-out-job" title="${esc(it.job_title || '')}">${esc(it.job_title || '未命名任务')}</p>
+        <div class="ws-out-meta">${fmtTime(it.finished_at || it.created_at)} · ${fmtDur(it.duration)} · ${fmtBytes(it.output_size)}${it.width ? ` · ${it.width}×${it.height}` : ''}</div>
+        <div class="ws-out-tags">${matting}${audio}<span class="badge badge-muted">缓推 ${(Number(it.motion || 0) * 100).toFixed(1)}%</span>${it.audio_ok === true && it.audio_md5_out ? `<span class="ws-out-md5 mono" title="成片音频 MD5：${esc(it.audio_md5_out)}">${esc(String(it.audio_md5_out).slice(0, 8))}</span>` : ''}</div>
+        <div class="ws-out-actions">
+          <a class="btn btn-primary btn-sm" href="${esc(dl)}" download="${esc(it.download_name || 'pianforge.mp4')}">${ICON('download', 'ic-sm')}下载成片</a>
+          <button class="btn btn-ghost btn-sm" type="button" data-action="reuse-output" data-tid="${esc(it.template_id)}" data-bid="${esc(it.background_id)}">${ICON('refresh', 'ic-sm')}再配一版</button>
+        </div>
+      </div>
+    </article>`;
+  }
+
+  function renderOutputs(force = false) {
+    const sig = JSON.stringify(S.outputs);
+    if (!force && S.sig.out === sig) return;
+    S.sig.out = sig;
+    const grid = $('#wsOutputsGrid');
+    const empty = $('#wsOutputsEmpty');
+    const count = $('#wsOutputsCount');
+    if (count) count.textContent = S.outputs.length ? `共 ${S.outputs.length} 条` : '';
+    if (!grid) return;
+    if (!S.outputs.length) {
+      grid.innerHTML = '';
+      if (empty) {
+        empty.classList.remove('hidden');
+        empty.innerHTML = `<div class="ws-empty-inner"><span class="ws-empty-ic">${ICON('film', 'ic-lg')}</span><b>成片库还是空的</b><p>先给模板挑一个新背景，生成完成后这里就能直接播放、下载。</p><button class="btn btn-ghost btn-sm" type="button" data-action="goto-generate">${ICON('wand', 'ic-sm')}去换背景</button></div>`;
+      }
+      return;
+    }
+    if (empty) empty.classList.add('hidden');
+    grid.innerHTML = S.outputs.map(outputCard).join('');
+  }
+
+  async function reuseOutput(tid, bid) {
+    let t = S.tMap.get(tid);
+    if (!t) {
+      try {
+        const r = await api('/api/workshop/templates?limit=0&ids=' + encodeURIComponent(tid));
+        t = (r.items || [])[0];
+        if (t) S.tMap.set(t.id, t);
+      } catch (_) { /* ignore */ }
+    }
+    if (!t || t.status !== 'ready' || t.source_exists === false) {
+      toast('对应模板已删除、未就绪或源视频不在原路径，无法复用组合', 'info', 5000);
+      return;
+    }
+    S.selT = new Set([tid]);
+    const hasBg = S.bgs.some((b) => b.id === bid && b.exists !== false);
+    S.selB = new Set(hasBg ? [bid] : []);
+    S.genError = '';
+    setTab('generate');
+    renderTemplates(true);
+    renderBackgrounds(true);
+    renderTop();
+    if (!hasBg) toast('原背景已删除，请重新选一个新背景', 'info');
+  }
+
+  // ------------------------------------------------------------ actions
+  async function scanTemplates() {
+    if (S.scanning) return;
+    const pathEl = $('#wsImportPath');
+    const path = pathEl ? pathEl.value.trim() : '';
+    if (!path) { toast('请先填写参考视频所在的文件夹或文件路径', 'info'); return; }
+    S.scanning = true;
+    const btn = $('#wsScanBtn');
+    if (btn) { btn.disabled = true; btn.innerHTML = `<span class="spin"></span>扫描登记中…`; }
+    try {
+      const recursive = $('#wsRecursive') ? $('#wsRecursive').checked : true;
+      const autoPrepare = $('#wsAutoPrepare') ? $('#wsAutoPrepare').checked : true;
+      const res = await api('/api/workshop/templates/import_path', { method: 'POST', body: { path, recursive, auto_prepare: autoPrepare } });
+      const added = Number(res.added) || 0, skipped = Number(res.skipped) || 0, scanned = Number(res.scanned) || 0;
+      if (added > 0) {
+        S.sortNew = true;
+        S.tplStatus = '';
+        S.search = '';
+        S.limit = 24;
+        const sortEl = $('#wsSortNew'); if (sortEl) sortEl.checked = true;
+        const st = $('#wsTplStatus'); if (st) st.value = '';
+        const sr = $('#wsSearchInput'); if (sr) sr.value = '';
+        let msg = `已登记 ${added} 条模板，跳过已登记 ${skipped} 条（共扫描 ${scanned} 个视频）`;
+        if (res.note) msg += `。${res.note}`;
+        toast(msg, 'ok', 6500);
+      } else {
+        toast(`扫描了 ${scanned} 个视频，没有新增（跳过已登记 ${skipped} 条）${res.note ? '。' + res.note : ''}`, 'info', 5500);
+      }
+      await loadAll();
+    } catch (e) {
+      toast('登记失败：' + (e.message || String(e)), 'err', 7000);
+    } finally {
+      S.scanning = false;
+      const b2 = $('#wsScanBtn');
+      if (b2) { b2.disabled = false; b2.innerHTML = `${ICON('folder')}扫描并登记`; }
+    }
+  }
+
+  async function uploadTemplates(input) {
+    const files = Array.from(input.files || []);
+    if (!files.length || S.uploading) return;
+    S.uploading = true;
+    const fd = new FormData();
+    for (const f of files) fd.append('files', f, f.name);
+    input.value = '';
+    toast(`正在上传 ${files.length} 个参考视频并登记…`, 'info', 3500);
+    try {
+      const res = await api('/api/workshop/templates/upload', { method: 'POST', body: fd });
+      const added = Number(res.added) || 0;
+      const errs = Array.isArray(res.errors) ? res.errors : [];
+      if (added > 0) {
+        S.sortNew = true; S.tplStatus = ''; S.search = ''; S.limit = 24;
+        const sortEl = $('#wsSortNew'); if (sortEl) sortEl.checked = true;
+        const st = $('#wsTplStatus'); if (st) st.value = '';
+        const sr = $('#wsSearchInput'); if (sr) sr.value = '';
+        toast(`已上传并登记 ${added} 条模板${errs.length ? `，${errs.length} 个失败` : ''}，正在自动拆层`, 'ok', 5500);
+      } else {
+        toast(`上传失败：${errs[0] || '没有可用文件'}`, 'err', 6500);
+      }
+      if (errs.length && added > 0) toast(errs.slice(0, 2).join('；'), 'err', 6500);
+      await loadAll();
+    } catch (e) {
+      toast('上传失败：' + (e.message || String(e)), 'err', 7000);
+    } finally {
+      S.uploading = false;
+    }
+  }
+
+  async function prepareOne(tid) {
+    try {
+      const res = await api(`/api/workshop/templates/${encodeURIComponent(tid)}/prepare`, { method: 'POST' });
+      if (res.queued) toast('已加入拆层队列', 'ok', 2600);
+      else toast('这条模板已在队列中或已就绪', 'info');
+      await loadAll();
+    } catch (e) {
+      toast('准备失败：' + (e.message || String(e)), 'err', 6500);
+    }
+  }
+
+  async function prepareBatchSelected() {
+    const ids = prepCandidates();
+    if (!ids.length) { toast('所选模板都已就绪或正在准备', 'info'); return; }
+    try {
+      const res = await api('/api/workshop/templates/prepare_batch', { method: 'POST', body: { ids } });
+      toast(`已提交 ${Number(res.queued) || 0} 条模板加入拆层队列`, 'ok');
+      await loadAll();
+    } catch (e) {
+      toast('准备失败：' + (e.message || String(e)), 'err', 6500);
+    }
+  }
+
+  async function prepareAllPending() {
+    const by = (S.overview && S.overview.templates_by_status) || {};
+    const n = (by.pending || 0) + (by.failed || 0);
+    if (!n) { toast('没有待处理或失败的模板', 'info'); return; }
+    if (n > 10 && !window.confirm(`将把全部 ${n} 条待处理 / 失败模板加入拆层队列。\n全量拆层较耗时（约 25–40 秒/条），期间可以继续使用页面，之后也能按状态筛选查看进度。\n\n继续？`)) return;
+    try {
+      const res = await api('/api/workshop/templates/prepare_batch', { method: 'POST', body: { ids: [] } });
+      toast(`已提交 ${Number(res.queued) || 0} 条模板加入拆层队列`, 'ok', 5000);
+      await loadAll();
+    } catch (e) {
+      toast('提交失败：' + (e.message || String(e)), 'err', 6500);
+    }
+  }
+
+  async function deleteTemplate(tid) {
+    const t = S.tMap.get(tid);
+    const name = t ? t.name : tid;
+    if (!window.confirm(`删除模板「${name}」？\n只删除模板登记与拆层缓存，不会删除源视频。`)) return;
+    try {
+      await api(`/api/workshop/templates/${encodeURIComponent(tid)}`, { method: 'DELETE' });
+      S.selT.delete(tid);
+      S.tMap.delete(tid);
+      toast('模板已删除', 'ok', 2600);
+      await loadAll();
+    } catch (e) {
+      toast('删除失败：' + (e.message || String(e)), 'err', 6500);
+    }
+  }
+
+  async function importBackgroundsPath() {
+    const input = $('#wsBgPath');
+    const raw = input ? input.value : '';
+    const paths = raw.split(/\r?\n/).map((s) => s.trim().replace(/^"|"$/g, '')).filter(Boolean);
+    if (!paths.length) { toast('请先填写图片、视频或文件夹路径', 'info'); return; }
+    const btn = $('#wsBgImportPathBtn');
+    if (btn) btn.disabled = true;
+    let added = 0, failed = [];
+    try {
+      for (const p of paths) {
+        try {
+          const res = await api('/api/workshop/backgrounds/import_path', { method: 'POST', body: { path: p } });
+          added += Number(res.added) || 0;
+        } catch (e) { failed.push(e.message || String(e)); }
+      }
+      if (added > 0) {
+        if (input) input.value = '';
+        toast(`已添加 ${added} 个背景素材`, 'ok');
+      }
+      if (failed.length) toast(`有 ${failed.length} 条路径未导入：${failed[0]}`, 'err', 6500);
+      await loadAll();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function uploadBackgrounds(input) {
+    const files = Array.from(input.files || []);
+    if (!files.length || S.uploading) return;
+    S.uploading = true;
+    const fd = new FormData();
+    for (const f of files) fd.append('files', f, f.name);
+    input.value = '';
+    try {
+      const res = await api('/api/workshop/backgrounds/upload', { method: 'POST', body: fd });
+      const added = Number(res.added) || 0;
+      const errs = Array.isArray(res.errors) ? res.errors : [];
+      if (added > 0) toast(`已添加 ${added} 个背景素材${errs.length ? `，${errs.length} 个失败` : ''}`, 'ok');
+      else toast(`上传失败：${errs[0] || '没有可用图片'}`, 'err', 6000);
+      await loadAll();
+    } catch (e) {
+      toast('上传失败：' + (e.message || String(e)), 'err', 6500);
+    } finally {
+      S.uploading = false;
+    }
+  }
+
+  async function deleteBackground(bid) {
+    const b = S.bgs.find((x) => x.id === bid);
+    if (!b) return;
+    if (b.builtin) { toast('内置样例背景不可删除', 'info'); return; }
+    if (!window.confirm(`删除背景「${b.name}」？`)) return;
+    try {
+      await api(`/api/workshop/backgrounds/${encodeURIComponent(bid)}`, { method: 'DELETE' });
+      S.selB.delete(bid);
+      toast('背景已删除', 'ok', 2600);
+      await loadAll();
+    } catch (e) {
+      toast('删除失败：' + (e.message || String(e)), 'err', 6500);
+    }
+  }
+
+  async function deleteJob(jid) {
+    const j = S.jobs.find((x) => x.id === jid);
+    const label = j && j.title ? `「${j.title}」` : '这个任务';
+    if (!window.confirm(`删除${label}及其已生成的成片？\n成片文件会从成片库与本地缓存中移除。`)) return;
+    try {
+      await api(`/api/workshop/jobs/${encodeURIComponent(jid)}`, { method: 'DELETE' });
+      toast('任务及成片已删除', 'ok', 2600);
+      await loadAll();
+    } catch (e) {
+      toast('删除失败：' + (e.message || String(e)), 'err', 6500);
+    }
+  }
+
+  async function refreshNow() {
+    const btn = $('#wsRefreshBtn');
+    if (btn) btn.disabled = true;
+    await loadAll();
+    if (btn) btn.disabled = false;
+  }
+
+  function clearTemplateFilter() {
+    S.search = ''; S.tplStatus = ''; S.limit = 24;
+    const sr = $('#wsSearchInput'); if (sr) sr.value = '';
+    const st = $('#wsTplStatus'); if (st) st.value = '';
+    loadAll();
+  }
+
+  // ------------------------------------------------------------ events
+  function onClick(e) {
+    const el = e.target instanceof Element ? e.target : (e.target && e.target.parentElement);
+    if (!el) return;
+
+    const tabBtn = el.closest('[data-ws-tab]');
+    if (tabBtn) { setTab(tabBtn.dataset.wsTab); return; }
+
+    const dv = el.closest('[data-detail-view]');
+    if (dv) {
+      if (S.detail) { S.detail.view = dv.dataset.detailView; renderDetail(); }
+      return;
+    }
+
+    const actionEl = el.closest('[data-action]');
+    if (actionEl) {
+      const action = actionEl.dataset.action;
+      if (action === 'select') return;
+      if (action === 'close-detail') { closeDetail(); return; }
+      if (action === 'delete-bg') { e.stopPropagation(); deleteBackground(actionEl.dataset.bid); return; }
+      if (action === 'quick-generate') { quickGenerate(actionEl.dataset.tid); return; }
+      if (action === 'detail') { openDetail(actionEl.dataset.tid); return; }
+      if (action === 'prepare') { prepareOne(actionEl.dataset.tid); return; }
+      if (action === 'delete-template') { deleteTemplate(actionEl.dataset.tid); return; }
+      if (action === 'delete-job') { deleteJob(actionEl.dataset.jid); return; }
+      if (action === 'reuse-output') { reuseOutput(actionEl.dataset.tid, actionEl.dataset.bid); return; }
+      if (action === 'goto-templates') { setTab('templates'); return; }
+      if (action === 'goto-generate') { setTab('generate'); return; }
+      if (action === 'clear-template-filter') { clearTemplateFilter(); return; }
+      if (action === 'load-demos') { setTab('templates'); refreshNow(); return; }
+    }
+
+    const rmTpl = el.closest('[data-remove-template]');
+    if (rmTpl) {
+      const tid = rmTpl.dataset.removeTemplate;
+      S.selT.delete(tid);
+      S.genError = '';
+      renderTop(); renderTemplates(true); renderGenerate(true);
+      return;
+    }
+
+    if (el.closest('#wsRefreshBtn')) { refreshNow(); return; }
+    if (el.closest('#wsScanBtn')) { scanTemplates(); return; }
+    if (el.closest('#wsLoadMoreBtn')) {
+      if (S.limit < S.tplTotal) { S.limit = Math.min(S.tplTotal, S.limit + 24); loadAll(); }
+      return;
+    }
+    if (el.closest('#wsSelectReadyBtn')) {
+      const ready = S.templates.filter((t) => t.status === 'ready');
+      if (!ready.length) { toast('本页没有已就绪的模板', 'info'); return; }
+      for (const t of ready) S.selT.add(t.id);
+      S.genError = '';
+      renderTop(); renderTemplates(true); renderGenerate(true);
+      return;
+    }
+    if (el.closest('#wsClearSelBtn')) {
+      S.selT.clear(); S.genError = '';
+      renderTop(); renderTemplates(true); renderGenerate(true);
+      return;
+    }
+    if (el.closest('#wsPrepareBatchBtn')) { prepareBatchSelected(); return; }
+    if (el.closest('#wsPrepareAllBtn')) { prepareAllPending(); return; }
+    if (el.closest('#wsToTemplatesBtn')) { setTab('templates'); return; }
+    if (el.closest('#wsBgImportPathBtn')) { importBackgroundsPath(); return; }
+    if (el.closest('#wsGenerateBtn')) { generateNow(); return; }
+
+    const bgCard = el.closest('.ws-bg-card');
+    if (bgCard) {
+      if (el.closest('button')) return;
+      toggleBg(bgCard.dataset.bid);
+      return;
+    }
+
+    const tplCard = el.closest('.ws-template-card');
+    if (tplCard) {
+      if (el.closest('input,label,a,button')) return;
+      toggleTemplate(tplCard.dataset.tid);
+    }
+  }
+
+  function onChange(e) {
+    const el = e.target instanceof Element ? e.target : null;
+    if (!el) return;
+    if (el.matches('input[data-action="select"]')) {
+      toggleTemplate(el.dataset.tid, el.checked);
+      return;
+    }
+    if (el.id === 'wsTplStatus') {
+      S.tplStatus = el.value; S.limit = 24; loadAll(); return;
+    }
+    if (el.id === 'wsSortNew') {
+      S.sortNew = el.checked; S.limit = 24; loadAll(); return;
+    }
+    if (el.id === 'wsTemplateFiles') { uploadTemplates(el); return; }
+    if (el.id === 'wsBgFiles') { uploadBackgrounds(el); return; }
+  }
+
+  function onInput(e) {
+    const el = e.target instanceof Element ? e.target : null;
+    if (!el) return;
+    if (el.id === 'wsMotionRange') {
+      S.motion = Number(el.value);
+      const label = $('#wsMotionLabel');
+      if (label) label.textContent = Number(S.motion).toFixed(1) + '%';
+      return;
+    }
+    if (el.id === 'wsSearchInput') {
+      if (S.searchTimer) clearTimeout(S.searchTimer);
+      S.searchTimer = setTimeout(() => {
+        S.searchTimer = null;
+        S.search = el.value.trim();
+        S.limit = 24;
+        loadAll();
+      }, 280);
+    }
+  }
+
+  function onKeydown(e) {
+    if (e.key === 'Escape' && S.detail) { closeDetail(); return; }
+    const el = e.target instanceof Element ? e.target : null;
+    if (!el) return;
+    if (el.classList.contains('ws-bg-card') && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      toggleBg(el.dataset.bid);
+    }
+  }
+
+  function bindEvents() {
+    root.addEventListener('click', onClick);
+    root.addEventListener('change', onChange);
+    root.addEventListener('input', onInput);
+    root.addEventListener('keydown', onKeydown);
+    if (!bindEvents._docBound) {
+      bindEvents._docBound = true;
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && S.detail && $('#workshopRoot')) closeDetail();
+      });
+    }
+  }
+
+  // ------------------------------------------------------------ public API
+  function mount(el) {
+    if (!el) return;
+    root = el;
+    if (!$('#workshopRoot', root)) {
+      buildShell();
+      bindEvents();
+      S.sig = {};
+      S.detail = null;
+    } else {
+      syncTabUI();
+    }
+    S.hidden = false;
+    loadAll();
+  }
+
+  function onShow() {
+    S.hidden = false;
+    if (root && $('#workshopRoot')) {
+      schedulePoll();
+    }
+  }
+
+  function onHide() {
+    S.hidden = true;
+    if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
+    if (S.searchTimer) { clearTimeout(S.searchTimer); S.searchTimer = null; }
+    closeDetail();
+  }
+
+  window.PFWorkshop = { mount, onShow, onHide, leave: onHide };
+})();
