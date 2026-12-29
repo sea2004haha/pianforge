@@ -817,6 +817,7 @@ class WorkshopService:
                             ii.update({
                                 "status": "done", "progress": 100.0, "stage": "完成", "error": None,
                                 "elapsed": res.get("elapsed"), "audio_ok": res.get("audio_ok"),
+                                "audio_status": res.get("audio_status"),
                                 "audio_md5_src": res.get("audio_md5_src", ""), "audio_md5_out": res.get("audio_md5_out", ""),
                                 "output_size": meta.get("size"), "duration": meta.get("duration"),
                                 "frames": meta.get("frames_rendered"),

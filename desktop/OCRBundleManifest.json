@@ -1,0 +1,63 @@
+{
+  "license": "Apache-2.0",
+  "license_url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+  "model_source": "PaddlePaddle official",
+  "release": "paddle3.0.0",
+  "files": {
+    "OCR-models-LICENSE.txt": {
+      "size": 11358,
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358
+    },
+    "OCR-models-NOTICE.md": {
+      "size": 1129,
+      "sha256": "a00e4edde45614f69ec4f9f34d21f4675ed476bd67807bcf007e915a112e3831",
+      "bytes": 1129
+    },
+    "PP-OCRv5_mobile_det/inference.json": {
+      "size": 229777,
+      "sha256": "05feef1acb00aa4cd7362b15f7f501fc4f99d7b1fa73c1c871e0c7b1504b0f5c",
+      "bytes": 229777
+    },
+    "PP-OCRv5_mobile_det/inference.pdiparams": {
+      "size": 4692937,
+      "sha256": "afa1820cb16c1fd0dad589d0f8b389139061c1ef6d68019685fd07be997dda5b",
+      "bytes": 4692937
+    },
+    "PP-OCRv5_mobile_det/inference.yml": {
+      "size": 903,
+      "sha256": "98069072e1b6b37d727fd9d9f11725faa46d6ea0de012f2ed26caea011c37699",
+      "bytes": 903
+    },
+    "PP-OCRv5_mobile_rec/inference.json": {
+      "size": 217724,
+      "sha256": "24587345250c7332d0fc6f9a44e794d078cdaeb64c302fef906f325619de2569",
+      "bytes": 217724
+    },
+    "PP-OCRv5_mobile_rec/inference.pdiparams": {
+      "size": 16458665,
+      "sha256": "2460da90875937c94db97eba74ae3d9e5d4c4c57c42f1f41531c09a26bcc771a",
+      "bytes": 16458665
+    },
+    "PP-OCRv5_mobile_rec/inference.yml": {
+      "size": 148345,
+      "sha256": "5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e",
+      "bytes": 148345
+    }
+  },
+  "archives": {
+    "PP-OCRv5_mobile_det": {
+      "size": 4935680,
+      "sha256": "50446e5d01ac2a73d5319c89513281f6578414c888c602f9af13f93feefffc58",
+      "url": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/PP-OCRv5_mobile_det_infer.tar",
+      "hf_revision": "0d63e78e2b680928f6b1747d76a08db6e645efb7"
+    },
+    "PP-OCRv5_mobile_rec": {
+      "size": 16834560,
+      "sha256": "566b9512b34e34a9f0db54d87b51fa5a0b9ed2cf1ab7e49728cc0b8b5a64f414",
+      "url": "https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/PP-OCRv5_mobile_rec_infer.tar",
+      "hf_revision": "682f20538d8c086cb2128e5cfac775e6c4904e85"
+    }
+  },
+  "schema": 1
+}

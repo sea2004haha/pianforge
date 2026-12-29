@@ -136,6 +136,20 @@ def run_extract(args) -> dict:
     return {"ok": True, "meta": info}
 
 
+def audio_validation(src_meta: dict, audio_ref: Path, output_path: Path) -> dict:
+    """Distinguish a deliberately trackless video from failed audio verification."""
+    if not src_meta.get("has_audio"):
+        unexpected_audio = bool(probe(output_path).get("has_audio"))
+        return {"audio_ok": False if unexpected_audio else None,
+                "audio_status": "mismatch" if unexpected_audio else "no_audio",
+                "audio_md5_src": "", "audio_md5_out": ""}
+    src_md5 = audio_md5(audio_ref)
+    out_md5 = audio_md5(output_path)
+    matched = bool(src_md5) and src_md5 == out_md5
+    return {"audio_ok": matched, "audio_status": "matched" if matched else "mismatch",
+            "audio_md5_src": src_md5, "audio_md5_out": out_md5}
+
+
 def run_render(args) -> dict:
     spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
     progress = _progress_writer(args.progress)
@@ -176,15 +190,12 @@ def run_render(args) -> dict:
         )
     progress(0.97, "校验音轨并生成封面…")
     poster_ok = _make_poster(output_path, poster_path)
-    src_md5 = audio_md5(audio_ref) if src_meta.get("has_audio") else ""
-    out_md5 = audio_md5(output_path) if src_meta.get("has_audio") else ""
+    audio = audio_validation(src_meta, audio_ref, output_path)
     result = {
         "ok": True,
         "meta": meta,
         "elapsed": round(time.time() - t0, 2),
-        "audio_md5_src": src_md5,
-        "audio_md5_out": out_md5,
-        "audio_ok": (bool(src_meta.get("has_audio")) and bool(src_md5) and src_md5 == out_md5),
+        **audio,
         "poster_ok": poster_ok,
         "motion": motion,
         "noise_floor": 2.5,

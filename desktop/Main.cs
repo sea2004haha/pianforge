@@ -126,7 +126,21 @@ internal sealed class MainWindow : Form
             pi.WorkingDirectory=appDir;pi.UseShellExecute=false;pi.CreateNoWindow=true;
             pi.RedirectStandardOutput=true;pi.RedirectStandardError=true;
             pi.StandardOutputEncoding=Encoding.UTF8;pi.StandardErrorEncoding=Encoding.UTF8;
+            foreach(var key in DesktopContract.AllowedReuseKeys) pi.EnvironmentVariables.Remove(key);
             foreach(var kv in DesktopContract.RuntimeEnvironment(root,port,token)) pi.EnvironmentVariables[kv.Key]=kv.Value;
+            string reusePath=Path.Combine(root,"runtime","reuse.json");
+            if(File.Exists(reusePath)){
+                try {
+                    var reuse=json.DeserializeObject(File.ReadAllText(reusePath,Encoding.UTF8)) as Dictionary<string,object>;
+                    object envValue;
+                    if(reuse!=null&&reuse.TryGetValue("environment",out envValue)){
+                        foreach(var pair in DesktopContract.ReuseEnvironment(envValue as Dictionary<string,object>)) {
+                            pi.EnvironmentVariables[pair.Key]=pair.Value;
+                            Note("已加载本机组件复用配置："+pair.Key);
+                        }
+                    }
+                }catch(Exception e){Note("复用配置无法读取，将使用安装目录组件："+e.Message);}
+            }
             backend=new Process();backend.StartInfo=pi;backend.EnableRaisingEvents=true;
             backend.OutputDataReceived+=(s,e)=>Note(e.Data);
             backend.ErrorDataReceived+=(s,e)=>Note(e.Data);

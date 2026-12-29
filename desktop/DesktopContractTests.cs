@@ -26,7 +26,15 @@ class DesktopContractTests {
             Check(paths["PIANFORGE_PORT"]=="34123","port");
             Check(paths["PIANFORGE_DATA"]==@"D:\测试 片炉\data\projects","private data");
             Check(paths["HF_HOME"]==@"D:\测试 片炉\cache\huggingface","private model cache");
-            Console.WriteLine("Desktop contract: 17 checks passed.");return 0;
+            var discovered=new Dictionary<string,object>{{"PIANFORGE_OCR_DET_DIR",Path.GetTempPath()},
+              {"PIANFORGE_FFMPEG",Path.Combine(Path.GetTempPath(),"not-existing-pianforge-ffmpeg.exe")},
+              {"PIANFORGE_DATA",Path.GetTempPath()},{"PIANFORGE_BGM_PATH",@"relative\file.onnx"}};
+            var reusable=DesktopContract.ReuseEnvironment(discovered);
+            Check(reusable.ContainsKey("PIANFORGE_OCR_DET_DIR"),"verified existing model directory config");
+            Check(!reusable.ContainsKey("PIANFORGE_FFMPEG"),"missing executable ignored");
+            Check(!reusable.ContainsKey("PIANFORGE_DATA"),"cannot override user data root");
+            Check(!reusable.ContainsKey("PIANFORGE_BGM_PATH"),"relative model path ignored");
+            Console.WriteLine("Desktop contract: 21 checks passed.");return 0;
         }catch(Exception e){Console.Error.WriteLine(e);return 1;}
     }
     static void Check(bool ok,string why){if(!ok)throw new Exception("FAILED: "+why);}

@@ -32,8 +32,9 @@ from . import FFMPEG, probe
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS_DIR = Path(os.environ.get("PIANFORGE_MODELS", str(ROOT / "models")))
-BIREFNET_PATH = MODELS_DIR / "birefnet_lite.onnx"
-BGM_PATH = MODELS_DIR / "bgm_hd.onnx"
+from pianforge_env import model_path as _model_path
+BIREFNET_PATH = _model_path("birefnet")
+BGM_PATH = _model_path("bgm")
 
 _lock = threading.RLock()
 _sessions: dict[str, object] = {}
@@ -93,6 +94,9 @@ def _bgm_session():
 def _u2net_session():
     with _lock:
         if "u2net" not in _sessions:
+            if os.environ.get("PIANFORGE_DESKTOP") == "1":
+                from scripts.desktop_prepare import select_u2net_home
+                os.environ["U2NET_HOME"] = str(select_u2net_home())
             from rembg import new_session
             _sessions["u2net"] = new_session("u2net")
         return _sessions["u2net"]
@@ -126,9 +130,10 @@ def subject_matte(frame_bgr: np.ndarray, backend: str = "auto") -> tuple[np.ndar
             use = "u2net"
     # 快速回退：rembg u2net（细叶植物容易漏，仅作模型缺失/失败时兜底）
     from PIL import Image
+    session = _u2net_session()
     from rembg import remove
     rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-    mask = remove(Image.fromarray(rgb), session=_u2net_session(), only_mask=True, post_process_mask=False)
+    mask = remove(Image.fromarray(rgb), session=session, only_mask=True, post_process_mask=False)
     matte = np.asarray(mask.convert("L"), dtype=np.float32) / 255.0
     if matte.shape[:2] != (H, W):
         matte = cv2.resize(matte, (W, H), interpolation=cv2.INTER_LINEAR)
@@ -269,6 +274,32 @@ def cover_image(img_bgr: np.ndarray, target_w: int, target_h: int, scale: float 
     x0 = max(0, (nw - target_w) // 2)
     y0 = max(0, (nh - target_h) // 2)
     return resized[y0:y0 + target_h, x0:x0 + target_w]
+
+
+class _MotionBackground:
+    """One current six-frame bucket; sequential rendering never revisits old buckets.
+
+    Replacing the historical dict prevents per-video memory growth while
+    keeping exactly the same cover crop, scale, interpolation and frame index.
+    """
+    def __init__(self, bg_orig: np.ndarray, width: int, height: int,
+                 total: int, motion: float):
+        self.bg_orig = bg_orig
+        self.width, self.height = width, height
+        self.total, self.motion = total, motion
+        self._key: int | None = None
+        self._frame: np.ndarray | None = None
+
+    def for_idx(self, idx: int) -> np.ndarray:
+        key = 0 if self.motion <= 0 else int(idx // 6)
+        if key == self._key and self._frame is not None:
+            return self._frame
+        frame_idx = 0 if key == 0 else min(self.total, key * 6)
+        scale = 1.0 + self.motion * (frame_idx / float(self.total))
+        self._frame = (cover_image(self.bg_orig, self.width, self.height, scale=scale)
+                       if scale > 1.0005 else self.bg_orig)
+        self._key = key
+        return self._frame
 
 
 def read_background(path: str | Path, W: int, H: int) -> np.ndarray:
@@ -545,7 +576,7 @@ def render_replaced(template_dir: str | Path, source_video: str | Path, backgrou
     total_est = max(1, total if total > 0 else int(round(duration * fps)))
     motion = max(0.0, min(0.2, float(motion or 0.0)))
 
-    base_cache: dict[int, np.ndarray] = {}
+    motion_bg = _MotionBackground(bg_orig, W, H, total_est, motion)
     matte_state: dict[str, object] = {"session": None, "error": ""}
     if BGM_PATH.exists():
         try:
@@ -555,26 +586,8 @@ def render_replaced(template_dir: str | Path, source_video: str | Path, backgrou
     else:
         matte_state["error"] = "未找到背景抠像模型，已回退经典迁移"
 
-    def base_for_idx(idx: int) -> np.ndarray:
-        # 背景缓推：每 6 帧更新一次底图（变化 <0.1% 缩放，肉眼无感），其余帧复用，省 CPU
-        if motion <= 0:
-            key = 0
-        else:
-            key = int(idx // 6)
-        cached = base_cache.get(key)
-        if cached is not None:
-            return cached
-        frame_idx = 0 if key == 0 else min(total_est, key * 6)
-        scale = 1.0 + motion * (frame_idx / float(total_est))
-        if scale > 1.0005:
-            base_u8 = cover_image(bg_orig, W, H, scale=scale)
-        else:
-            base_u8 = bg_orig
-        base_cache[key] = base_u8
-        return base_u8
-
     def push(frame_bgr: np.ndarray, idx: int):
-        base_u8 = base_for_idx(idx)
+        base_u8 = motion_bg.for_idx(idx)
         sess = matte_state["session"]
         if idx == 0:
             result = base_u8.copy()

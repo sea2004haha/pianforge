@@ -1,0 +1,2 @@
+# Preserve the exact SHA-pinned manifest across Windows checkout settings.
+/desktop/OCRBundleManifest.json -text

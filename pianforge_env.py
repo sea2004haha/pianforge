@@ -183,28 +183,41 @@ def tool_status(name: str, base_tools_dir: Path | None = None) -> dict:
     }
 
 
-def model_path(key: str, base_models_dir: Path | None = None) -> Path:
-    folder = Path(base_models_dir) if base_models_dir else models_dir()
-    return folder / MODELS[key]["filename"]
+MODEL_OVERRIDE_ENV = {"birefnet": "PIANFORGE_BIREFNET_PATH", "bgm": "PIANFORGE_BGM_PATH"}
 
 
 @functools.lru_cache(maxsize=24)
 def _cached_model_hash(path: str, size: int, mtime_ns: int, ctime_ns: int) -> str:
-    # Stat values make reuse safe for ordinary file replacement/edit; avoid
-    # hashing a 214 MiB model on every health/UI poll.
     return sha256_file(Path(path))
 
 
-def model_available(key: str, base_models_dir: Path | None = None) -> bool:
-    path = model_path(key, base_models_dir)
+def verified_model_path(key: str, path: Path) -> bool:
     try:
         stat = path.stat()
         expected = MODELS[key]
         return (path.is_file() and stat.st_size == expected["size"]
                 and _cached_model_hash(str(path.resolve()), stat.st_size,
                                        stat.st_mtime_ns, stat.st_ctime_ns) == expected["sha256"])
-    except OSError:
+    except (OSError, ValueError):
         return False
+
+
+def model_path(key: str, base_models_dir: Path | None = None) -> Path:
+    # A discovered shared model is read-only. Validate every resolution (hash
+    # cache keyed by file stat); invalid/missing shared path falls back to the
+    # isolated installed model directory, never gets repaired in place.
+    folder = Path(base_models_dir) if base_models_dir else models_dir()
+    if base_models_dir is None:
+        override = os.environ.get(MODEL_OVERRIDE_ENV[key])
+        if override:
+            path = Path(override)
+            if path.is_absolute() and verified_model_path(key, path):
+                return path
+    return folder / MODELS[key]["filename"]
+
+
+def model_available(key: str, base_models_dir: Path | None = None) -> bool:
+    return verified_model_path(key, model_path(key, base_models_dir))
 
 
 def sha256_file(path: Path) -> str:
@@ -320,6 +333,9 @@ def run_pip_install(specs: list[str], log=None, index_url: str | None = None, ti
     """Run pip in the current interpreter and stream its output to ``log``."""
     if not specs:
         return True
+    if os.environ.get("PIANFORGE_DESKTOP") == "1" and sys.prefix == sys.base_prefix:
+        _emit(log, "[FAIL] 桌面版必须在片炉专用虚拟环境安装依赖；已保护系统 Python 不被修改")
+        return False
     cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
            "--progress-bar", "off", "--timeout", "30", "--retries", "2"]
     if index_url:
@@ -417,6 +433,10 @@ def install_models(keys: list[str] | None = None, base_models_dir: Path | None =
             continue
         expected = MODELS[key]
         target = folder / expected["filename"]
+        resolved = model_path(key, base_models_dir)
+        if resolved != target and verified_model_path(key, resolved):
+            _emit(log, f"[ok] {expected['name']} 复用现有已校验模型（只读）：{resolved}")
+            continue
         if target.is_file():
             ok, info = verify_model(key, target)
             if ok:

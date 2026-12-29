@@ -63,7 +63,9 @@ def get_ocr():
     global OCR_CACHE
     if OCR_CACHE is None:
         from paddleocr import PaddleOCR
+        from scripts.desktop_prepare import ocr_model_options
         OCR_CACHE = PaddleOCR(
+            **ocr_model_options(),
             text_detection_model_name="PP-OCRv5_mobile_det",
             text_recognition_model_name="PP-OCRv5_mobile_rec",
             use_doc_orientation_classify=False, use_doc_unwarping=False,
@@ -76,6 +78,9 @@ def get_ocr():
 def get_seg_session():
     global SEG_SESSION
     if SEG_SESSION is None:
+        from scripts.desktop_prepare import select_u2net_home
+        if os.environ.get("PIANFORGE_DESKTOP") == "1":
+            os.environ["U2NET_HOME"] = str(select_u2net_home())
         from rembg import new_session
         SEG_SESSION = new_session("u2netp")
     return SEG_SESSION
@@ -429,6 +434,9 @@ def _clean_transcript(segments):
 
 def _transcribe(wav16: str, model_name="small"):
     from faster_whisper import WhisperModel
+    if os.environ.get("PIANFORGE_DESKTOP") == "1":
+        from scripts.desktop_prepare import _whisper_name
+        model_name = _whisper_name()
     if model_name not in WHISPER_CACHE:
         WHISPER_CACHE[model_name] = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=8, num_workers=1)
     model = WHISPER_CACHE[model_name]

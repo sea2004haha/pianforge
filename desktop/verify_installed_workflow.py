@@ -7,7 +7,7 @@ import argparse, hashlib, json, os, secrets, socket, subprocess, sys, time
 from pathlib import Path
 from urllib import request, error, parse
 
-def check_installed(root: Path):
+def check_installed(root: Path, without_audio: bool = False):
     root=root.resolve()
     if not (root/"runtime/python-path.txt").is_file() or not (root/"app/server.py").is_file():
         raise RuntimeError("not an installed desktop package")
@@ -19,17 +19,27 @@ def check_installed(root: Path):
         # test installer may create the workshop structure, but referenced real media must never exist
         if list(p.glob("p_*")): raise RuntimeError("existing user project in test installation")
     py=Path((root/"runtime/python-path.txt").read_text(encoding="utf-8-sig").strip())
-    inp=root/"test-inputs";inp.mkdir(exist_ok=True)
+    suffix="-no-audio" if without_audio else ""
+    inp=root/("test-inputs"+suffix);inp.mkdir(exist_ok=True)
     env=os.environ.copy()
     for k,v in {
-        "PIANFORGE_DATA":root/"test-run"/"projects",
-        "PIANFORGE_WORKSHOP":root/"test-run"/"workshop",
+        "PIANFORGE_DATA":root/("test-run"+suffix)/"projects",
+        "PIANFORGE_WORKSHOP":root/("test-run"+suffix)/"workshop",
         "PIANFORGE_MODELS":root/"models","PIANFORGE_TOOLS":root/"tools",
         "HF_HOME":root/"cache/huggingface","PADDLE_PDX_CACHE_HOME":root/"cache/paddle",
         "U2NET_HOME":root/"cache/u2net","PIP_CACHE_DIR":root/"cache/pip",
+        "PIANFORGE_PRIVATE_U2NET_HOME":root/"cache/u2net",
         "TEMP":root/"cache/tmp","TMP":root/"cache/tmp",
         "NUMBA_CACHE_DIR":root/"cache/numba","TORCH_HOME":root/"cache/torch","XDG_CACHE_HOME":root/"cache/xdg",
         }.items(): env[k]=str(v)
+    reuse_config=root/"runtime/reuse.json"
+    if reuse_config.exists():
+        allow={"PIANFORGE_BIREFNET_PATH","PIANFORGE_BGM_PATH","PIANFORGE_OCR_DET_DIR",
+               "PIANFORGE_OCR_REC_DIR","PIANFORGE_ASR_MODEL","U2NET_HOME","PIANFORGE_FFMPEG","PIANFORGE_FFPROBE"}
+        reuse=json.loads(reuse_config.read_text(encoding="utf-8-sig"))["environment"]
+        for k,v in reuse.items():
+            if k in allow and isinstance(v,str) and Path(v).is_absolute() and Path(v).exists():
+                env[k]=v
     for k in ("PIANFORGE_DATA","PIANFORGE_WORKSHOP","TEMP"): Path(env[k]).mkdir(parents=True,exist_ok=True)
     sock=socket.socket();sock.bind(("127.0.0.1",0));port=sock.getsockname()[1];sock.close()
     token=secrets.token_hex(32)
@@ -42,10 +52,12 @@ def check_installed(root: Path):
     ff=subprocess.check_output([str(py),"-c","import pianforge_env;print(pianforge_env.resolve_tool('ffmpeg'))"],
                               cwd=app,env=env,text=True,encoding="utf-8").strip().splitlines()[-1]
     src=inp/"参考_无音乐.mp4"; bg=inp/"背景.png"
-    subprocess.run([ff,"-hide_banner","-v","error","-y","-f","lavfi","-i","color=c=0x324739:s=180x320:r=15:d=1.2",
-                    "-f","lavfi","-i","anullsrc=r=44100:cl=stereo",
-                    "-vf","drawbox=x=48:y=95:w=84:h=50:color=yellow:t=fill:enable='gte(t,0.4)'",
-                    "-t","1.2","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac",str(src)],check=True,env=env)
+    cmd=[ff,"-hide_banner","-v","error","-y","-f","lavfi","-i","color=c=0x324739:s=180x320:r=15:d=1.2"]
+    if not without_audio: cmd += ["-f","lavfi","-i","anullsrc=r=44100:cl=stereo"]
+    cmd += ["-vf","drawbox=x=48:y=95:w=84:h=50:color=yellow:t=fill:enable='gte(t,0.4)'",
+            "-t","1.2","-c:v","libx264","-pix_fmt","yuv420p"]
+    cmd += ["-an"] if without_audio else ["-c:a","aac"]
+    subprocess.run(cmd+[str(src)],check=True,env=env)
     # PNG through installed PIL to avoid camera/third-party media and network.
     subprocess.run([str(py),"-c","from PIL import Image;import sys;Image.new('RGB',(180,320),(65,110,205)).save(sys.argv[1])",str(bg)],check=True,env=env)
     opener=request.build_opener(request.ProxyHandler({}))
@@ -64,7 +76,7 @@ def check_installed(root: Path):
             time.sleep(.8)
         raise TimeoutError("timed out; last result "+repr(last))
     proof={}
-    log=root/"logs"/"installed-workflow-verify.log"
+    log=root/"logs"/("installed-workflow-verify"+suffix+".log")
     with log.open("wb") as logfile:
         proc=subprocess.Popen([str(py),"-u","server.py"],cwd=app,env=env,stdout=logfile,stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
@@ -103,13 +115,13 @@ def check_installed(root: Path):
             it=wait(rendered,200)
             out=call(it["download_url"],raw=True)
             assert out.startswith(b"\x00\x00") and b"ftyp" in out[:64]
-            assert it.get("audio_ok") is True, it
+            assert (it.get("audio_ok") is None and it.get("audio_status")=="no_audio") if without_audio else it.get("audio_ok") is True, it
             output=Path(env["PIANFORGE_WORKSHOP"])/parse.unquote(it["download_url"].split("/workshop_media/",1)[1])
             assert hashlib.sha256(out).hexdigest()==hashlib.sha256(output.read_bytes()).hexdigest()
             probe_text=subprocess.check_output([str(py),"-c","from engine import probe;import json,sys;print(json.dumps(probe(sys.argv[1])))",
                                 str(output)],cwd=app,env=env,text=True,encoding="utf-8")
             proof["output"]=json.loads(probe_text)
-            proof["render"]={k:it.get(k) for k in ("audio_ok","matting_mode","render_engine","output_size","duration","width","height")}
+            proof["render"]={k:it.get(k) for k in ("audio_ok","audio_status","matting_mode","render_engine","output_size","duration","width","height")}
             proof["download_sha256"]=hashlib.sha256(out).hexdigest()
             # Real frame check: first frame should be blue, middle yellow overlay preserved.
             raw=subprocess.check_output([ff,"-v","error","-ss","0.0","-i",str(output),"-frames:v","1","-f","rawvideo","-pix_fmt","rgb24","pipe:1"])
@@ -124,6 +136,6 @@ def check_installed(root: Path):
             if proc.poll() is None:
                 subprocess.run(["taskkill","/PID",str(proc.pid),"/T","/F"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                 proc.wait(timeout=10)
-    (root/"logs"/"installed-workflow-verify.json").write_text(json.dumps(proof,ensure_ascii=False,indent=2),encoding="utf-8")
+    (root/"logs"/("installed-workflow-verify"+suffix+".json")).write_text(json.dumps(proof,ensure_ascii=False,indent=2),encoding="utf-8")
 if __name__=="__main__":
-    p=argparse.ArgumentParser();p.add_argument("--target",required=True,type=Path);a=p.parse_args();check_installed(a.target)
+    p=argparse.ArgumentParser();p.add_argument("--target",required=True,type=Path);p.add_argument("--without-audio",action="store_true");a=p.parse_args();check_installed(a.target,a.without_audio)

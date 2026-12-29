@@ -984,7 +984,9 @@
       : it.matting_mode === 'classic_fallback'
         ? `<span class="badge badge-pink" title="抠像模型未生效，已回退经典算法：${esc(it.matting_error || '未知原因')}">兼容回退</span>`
         : '';
-    const audio = it.audio_ok === true
+    const audio = it.audio_status === 'no_audio'
+      ? '<span class="badge badge-muted" title="参考视频与成片均没有音轨">无音轨</span>'
+      : it.audio_ok === true
       ? '<span class="badge badge-green">原声校验一致</span>'
       : it.audio_ok === false
         ? '<span class="badge badge-pink" title="成片音轨哈希与模板不一致">音频校验异常</span>'

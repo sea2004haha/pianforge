@@ -62,6 +62,32 @@ public static class DesktopContract
         b.Append('\\', slash * 2); b.Append('"'); return b.ToString();
     }
 
+    public static readonly string[] AllowedReuseKeys = {
+        "PIANFORGE_BIREFNET_PATH", "PIANFORGE_BGM_PATH", "PIANFORGE_OCR_DET_DIR",
+        "PIANFORGE_OCR_REC_DIR", "PIANFORGE_ASR_MODEL", "U2NET_HOME",
+        "PIANFORGE_FFMPEG", "PIANFORGE_FFPROBE"
+    };
+    public static Dictionary<string,string> ReuseEnvironment(Dictionary<string,object> configured)
+    {
+        var result = new Dictionary<string,string>(StringComparer.Ordinal);
+        if (configured == null) return result;
+        foreach (var key in AllowedReuseKeys) {
+            object entry;
+            if (!configured.TryGetValue(key,out entry) || !(entry is string)) continue;
+            string path=(string)entry;
+            // Only a local absolute drive path, never a relative/UNC URL or arbitrary environment variable.
+            if (path.Length<3 || !Char.IsLetter(path[0]) || path[1]!=':' ||
+                (path[2]!='\\' && path[2]!='/')) continue;
+            try {
+                path=Path.GetFullPath(path);
+                bool file = key=="PIANFORGE_BIREFNET_PATH" || key=="PIANFORGE_BGM_PATH" ||
+                    key=="PIANFORGE_FFMPEG" || key=="PIANFORGE_FFPROBE";
+                if (file ? File.Exists(path) : Directory.Exists(path)) result[key]=path;
+            } catch {}
+        }
+        return result;
+    }
+
     public static Dictionary<string,string> RuntimeEnvironment(string root,int port,string token)
     {
         return new Dictionary<string,string> {
@@ -69,7 +95,7 @@ public static class DesktopContract
             {"PIANFORGE_NO_BROWSER","1"}, {"PIANFORGE_DATA",Path.Combine(root,"data","projects")},
             {"PIANFORGE_WORKSHOP",Path.Combine(root,"data","workshop")}, {"PIANFORGE_MODELS",Path.Combine(root,"models")},
             {"PIANFORGE_TOOLS",Path.Combine(root,"tools")}, {"HF_HOME",Path.Combine(root,"cache","huggingface")},
-            {"PADDLE_PDX_CACHE_HOME",Path.Combine(root,"cache","paddle")}, {"U2NET_HOME",Path.Combine(root,"cache","u2net")},
+            {"PADDLE_PDX_CACHE_HOME",Path.Combine(root,"cache","paddle")}, {"U2NET_HOME",Path.Combine(root,"cache","u2net")}, {"PIANFORGE_PRIVATE_U2NET_HOME",Path.Combine(root,"cache","u2net")},
             {"PIP_CACHE_DIR",Path.Combine(root,"cache","pip")}, {"TEMP",Path.Combine(root,"cache","tmp")}, {"TMP",Path.Combine(root,"cache","tmp")},
             {"NUMBA_CACHE_DIR",Path.Combine(root,"cache","numba")}, {"TORCH_HOME",Path.Combine(root,"cache","torch")}, {"XDG_CACHE_HOME",Path.Combine(root,"cache","xdg")}, {"MPLCONFIGDIR",Path.Combine(root,"cache","matplotlib")},
             {"HF_HUB_OFFLINE","1"}, {"PYTHONIOENCODING","utf-8"}, {"PYTHONUNBUFFERED","1"}, {"PYTHONDONTWRITEBYTECODE","1"},

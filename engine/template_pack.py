@@ -29,13 +29,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .composite import blend_rgba_u8
 from .template import (
     FFMPEG,
+    _MotionBackground,
     _bgm_matte,
     _bgm_session,
     _emit,
     _ffmpeg_audio_args,
-    cover_image,
     probe,
     read_background,
     salvage_overlay_mask,
@@ -172,25 +173,51 @@ def bake_pack(template_dir: str | Path, source_video: str | Path, *, src_meta: d
     encode_note = "压缩封装透明层" if compact else "无损封装透明层"
     frames_done = 0
     layer = np.empty((H, W, 4), dtype=np.uint8)
+    # The zero setting is useful for reproducible before/after benchmarking.
+    # Never use approximate frame similarity: every changed decoded pixel
+    # goes through the original model/mask path.
+    exact_reuse = os.environ.get("PIANFORGE_PACK_EXACT_REUSE", "1").strip().lower() not in (
+        "0", "false", "off", "no")
+    previous_frame: np.ndarray | None = None
+    inference_calls = exact_reused_frames = empty_skipped_frames = 0
 
     def write_layer(idx: int, frame: np.ndarray | None, session):
-        nonlocal layer
+        nonlocal previous_frame, inference_calls, exact_reused_frames, empty_skipped_frames
         if idx == 0 or frame is None:
-            layer[..., :3] = 0
-            layer[..., 3] = 0
+            layer.fill(0)
+            # The first frame is special: it is forced transparent even when
+            # the separately encoded JPEG clean plate differs. It is not a
+            # reusable result for the second frame.
+        elif exact_reuse and previous_frame is not None and np.array_equal(previous_frame, frame):
+            # Reuse the already quantized layer, but still submit every frame
+            # to the encoder to maintain the original fps and duration.
+            exact_reused_frames += 1
         else:
             changed = cv2.absdiff(frame, clean).max(axis=2) > 3.0
-            alpha, fgr = _bgm_matte(session, frame, clean)
-            # 按 composite_matted 的同一规则生成等价 RGBA：
-            #   out = base*(1-a) + fgr*a（未变化 -> base；回贴组件 -> 原帧）
-            a = np.where(changed, alpha, 0.0)
-            rgb = np.clip(fgr, 0, 255)
-            chosen = salvage_overlay_mask(frame, clean, alpha)
-            if chosen.any():
-                a = np.where(chosen, 1.0, a)
-                rgb = np.where(chosen[..., None], frame.astype(np.float32), rgb)
-            layer[..., :3] = np.clip(rgb + 0.5, 0, 255).astype(np.uint8)
-            layer[..., 3] = np.clip(a * 255.0 + 0.5, 0, 255).astype(np.uint8)
+            if exact_reuse and not compact and not changed.any():
+                # The original masks alpha to zero everywhere. Writing zero
+                # hidden RGB is perceptually identical for straight-alpha FFV1.
+                # Do NOT use this shortcut for lossy VP9: hidden RGB affects
+                # chroma subsampling/prediction around later visible regions.
+                layer.fill(0)
+                empty_skipped_frames += 1
+            else:
+                inference_calls += 1
+                alpha, fgr = _bgm_matte(session, frame, clean)
+                # 按 composite_matted 的同一规则生成等价 RGBA：
+                #   out = base*(1-a) + fgr*a（未变化 -> base；回贴组件 -> 原帧）
+                a = np.where(changed, alpha, 0.0)
+                rgb = np.clip(fgr, 0, 255)
+                chosen = salvage_overlay_mask(frame, clean, alpha)
+                if chosen.any():
+                    a = np.where(chosen, 1.0, a)
+                    rgb = np.where(chosen[..., None], frame.astype(np.float32), rgb)
+                layer[..., :3] = np.clip(rgb + 0.5, 0, 255).astype(np.uint8)
+                layer[..., 3] = np.clip(a * 255.0 + 0.5, 0, 255).astype(np.uint8)
+            if exact_reuse:
+                # Decoder implementations may reuse buffers; own a single
+                # copy of the last non-first frame, never an unbounded cache.
+                previous_frame = frame.copy()
         try:
             proc.stdin.write(layer.tobytes())
         except (BrokenPipeError, ValueError) as e:
@@ -241,6 +268,8 @@ def bake_pack(template_dir: str | Path, source_video: str | Path, *, src_meta: d
         "has_audio": bool(src_meta.get("has_audio")), "audio_file": audio_name, "audio_codec": audio_codec,
         "matting_mode": "background_matting", "source_video": str(source_video),
         "baked_at": time.time(), "bake_seconds": round(time.time() - t0, 2),
+        "inference_calls": inference_calls, "exact_reused_frames": exact_reused_frames,
+        "empty_skipped_frames": empty_skipped_frames, "exact_reuse_enabled": exact_reuse,
     }
     _atomic_json(pdir / "pack.json", meta)
     _emit(progress, 1.0, f"预制快渲层完成（{frames_done} 帧，{meta['bake_seconds']}s）")
@@ -286,18 +315,7 @@ def render_pack(template_dir: str | Path, background_path: str | Path, output_pa
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     motion = max(0.0, min(0.2, float(motion or 0.0)))
     frame_bytes = W * H * 4
-    base_cache: dict[int, np.ndarray] = {}
-
-    def base_for_idx(idx: int) -> np.ndarray:
-        key = 0 if motion <= 0 else int(idx // 6)
-        cached = base_cache.get(key)
-        if cached is not None:
-            return cached
-        frame_idx = 0 if key == 0 else min(total, key * 6)
-        scale = 1.0 + motion * (frame_idx / float(total))
-        base_u8 = cover_image(bg_orig, W, H, scale=scale) if scale > 1.0005 else bg_orig
-        base_cache[key] = base_u8
-        return base_u8
+    motion_bg = _MotionBackground(bg_orig, W, H, total, motion)
 
     frames_done = 0
     try:
@@ -306,15 +324,8 @@ def render_pack(template_dir: str | Path, background_path: str | Path, output_pa
             if len(raw) != frame_bytes:
                 raise RuntimeError(f"快渲层帧数不足：期望 {total}，读到 {idx}")
             layer = np.frombuffer(raw, dtype=np.uint8).reshape(H, W, 4)
-            base = base_for_idx(idx)
-            alpha_u8 = layer[..., 3]
-            if idx == 0 or not alpha_u8.any():
-                out = base.copy()
-            else:
-                a = alpha_u8.astype(np.float32) * (1.0 / 255.0)
-                a3 = a[..., None]
-                out = (a3 * layer[..., :3].astype(np.float32) +
-                       (1.0 - a3) * base.astype(np.float32) + 0.5).astype(np.uint8)
+            base = motion_bg.for_idx(idx)
+            out = base.copy() if idx == 0 else blend_rgba_u8(base, layer)
             try:
                 enc.stdin.write(out.tobytes())
             except (BrokenPipeError, ValueError) as e:
