@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from engine import FFMPEG, probe, write_wav  # noqa: E402
+from engine import FFMPEG, probe, write_wav, imread_unicode, imwrite_unicode  # noqa: E402
 from engine import workshop_api  # noqa: E402
 from engine import template as template_module  # noqa: E402
 from engine.template import BGM_PATH, audio_md5, composite_matted, composite_residual, render_replaced  # noqa: E402
@@ -165,8 +165,8 @@ def _make_template_clip(tmp_path: Path):
     cv2.circle(clean, (W // 2, H // 2 + 10), 46, (245, 245, 245), thickness=cv2.FILLED)
     matte = np.zeros((H, W), np.uint8)
     cv2.circle(matte, (W // 2, H // 2 + 10), 46, 255, thickness=cv2.FILLED)
-    cv2.imwrite(str(tdir / "clean.jpg"), clean)
-    cv2.imwrite(str(tdir / "matte.png"), matte)
+    assert imwrite_unicode(tdir / "clean.jpg", clean)
+    assert imwrite_unicode(tdir / "matte.png", matte)
     raw = tmp_path / "raw.mp4"
     vw = cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
     for i in range(N):
@@ -245,7 +245,7 @@ def test_composite_matted_restores_missed_sticker_and_replaces_old_subject(tmp_p
         if i == 0:
             clean = frame.copy()
     cap.release()
-    base = cv2.imread(str(newbg))
+    base = imread_unicode(newbg)
     session = template_module._bgm_session()
     out = composite_matted(base, clean, frame, session)
     # 白色圆形是首帧里的旧主体：第 0 帧参考之外的帧也不能把它抠回来

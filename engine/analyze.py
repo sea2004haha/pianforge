@@ -28,7 +28,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from . import FFMPEG, cut_audio, extract_audio, probe, read_wav, rms_db, run, save_frame, to_wav_mono16
+from . import FFMPEG, cut_audio, extract_audio, probe, read_wav, rms_db, run, save_frame, to_wav_mono16, imwrite_unicode
 
 ROOT = Path(__file__).resolve().parent.parent
 OCR_CACHE = None
@@ -481,7 +481,8 @@ def analyze_video(project: dict, project_dir: Path, progress=None) -> dict:
         x, y, w, h = comp
         eid = f"e{len(events) + 1}"
         raw_path = sprites_dir / f"{eid}_raw.png"
-        cv2.imwrite(str(raw_path), frame[y:y + h, x:x + w])
+        if not imwrite_unicode(raw_path, frame[y:y + h, x:x + w]):
+            raise RuntimeError(f"无法保存贴纸素材：{raw_path.name}")
         ev = {"id": eid, "kind": "sprite", "t_start": round(t, 3), "detect_frame": idx,
               "orig_bbox": [int(x), int(y), int(w), int(h)], "bbox": [int(x), int(y), int(w), int(h)],
               "raw": f"assets/sprites/{eid}_raw.png", "raw_w": int(w), "raw_h": int(h),
@@ -615,9 +616,11 @@ def analyze_video(project: dict, project_dir: Path, progress=None) -> dict:
         raise RuntimeError("未能从视频中解码出任何画面")
     bg_raw_path = assets / "background_raw.jpg"
     bg_path = assets / "background.jpg"
-    cv2.imwrite(str(bg_raw_path), base_frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    if not imwrite_unicode(bg_raw_path, base_frame, [cv2.IMWRITE_JPEG_QUALITY, 95]):
+        raise RuntimeError("无法写入参考底图，请检查磁盘空间和目录权限。")
     end_path = assets / "end_frame.jpg"
-    cv2.imwrite(str(end_path), last_frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    if not imwrite_unicode(end_path, last_frame, [cv2.IMWRITE_JPEG_QUALITY, 95]):
+        raise RuntimeError("无法写入结束帧，请检查磁盘空间和目录权限。")
 
     # 从 events 中剥离不可序列化字段
     raw_events = []
@@ -668,7 +671,8 @@ def analyze_video(project: dict, project_dir: Path, progress=None) -> dict:
     text_tracks = [tr for tr in text_tracks if not _is_noise_track(tr, len(samples))]
     base_tracks = [tr for tr in text_tracks if tr["source"] == "base"]
     clean_base, cleaned_regions = _inpaint_base_text(base_frame, base_tracks)
-    cv2.imwrite(str(bg_path), clean_base, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    if not imwrite_unicode(bg_path, clean_base, [cv2.IMWRITE_JPEG_QUALITY, 95]):
+        raise RuntimeError("无法写入拆解背景，请检查磁盘空间和目录权限。")
 
     # 把逐帧差分检测到的文字动画（而不是贴纸）标记出来：只与通过质量过滤的文字轨迹采样框比对
     text_box_items = []

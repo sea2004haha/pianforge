@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -37,9 +38,22 @@ from engine.template_pack import (  # noqa: E402
 def _atomic_json(path: str | Path, data: dict):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, p)
+    # 服务端每 0.3 秒读取一次进度文件；Windows 上读取瞬间 os.replace 可能报
+    # PermissionError，重试即可，不能因此丢掉整条模板的准备结果。
+    for attempt in range(40):
+        try:
+            os.replace(tmp, p)
+            return
+        except PermissionError:
+            if attempt == 39:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+            time.sleep(0.03)
 
 
 def _progress_writer(progress_path: str | Path):

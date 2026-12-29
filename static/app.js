@@ -82,6 +82,63 @@
     setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 260); }, ms);
   }
 
+  // Optional native bridge, absent in regular browsers.
+  const desktop = {
+    available: () => typeof window.pianforgeDesktop?.request === 'function',
+    request: async (action, payload) => {
+      if (!desktop.available()) throw new Error('桌面功能暂未连接，请稍后重试。');
+      return await window.pianforgeDesktop.request(action, payload);
+    },
+    paths: async (kind, folder = false) => {
+      const result = await desktop.request(folder ? 'pickFolder' : 'pickFiles', {kind});
+      return folder
+        ? (typeof result?.path === 'string' && result.path ? [result.path] : [])
+        : (Array.isArray(result?.paths) ? result.paths.filter(p => typeof p === 'string' && p) : []);
+    },
+    updateMode: () => document.documentElement.classList.toggle('desktop-mode', desktop.available())
+  };
+  window.PianforgeDesktopUI = desktop;
+  desktop.updateMode();
+  window.addEventListener('pianforge-desktop-ready', desktop.updateMode);
+  // In the native app every existing output download becomes a Save dialog.
+  // Cancel / error never opens a browser or destroys the generated local file.
+  document.addEventListener('click', async (event) => {
+    if (!desktop.available()) return;
+    const link = event.target?.closest?.('a[download]');
+    if (!link) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (link.dataset.saving) return;
+    try {
+      const url = new URL(link.getAttribute('href') || '', window.location.href);
+      if (url.origin !== window.location.origin || !/^\/(media|workshop_media)\//.test(url.pathname))
+        throw new Error('只允许保存片炉生成的本地文件');
+      link.dataset.saving = 'true';
+      link.setAttribute('aria-busy', 'true');
+      const result = await desktop.request('saveOutput', {url: url.pathname + url.search, name: link.getAttribute('download') || 'pianforge.mp4'});
+      if (result?.saved) toast('已保存：' + (result.path || link.getAttribute('download') || '成片'), 'ok', 6000);
+    } catch (err) {
+      toast('保存失败：' + (err.message || String(err)) + '。请检查目标磁盘空间/权限后重试。', 'err', 8000);
+    } finally {
+      delete link.dataset.saving;
+      link.removeAttribute('aria-busy');
+    }
+  }, true);
+  async function pickLegacyProject(folder = false) {
+    if (!desktop.available()) {
+      if (!folder) $('#fileRef')?.click();
+      return;
+    }
+    if (pickLegacyProject.busy) return;
+    pickLegacyProject.busy = true;
+    try {
+      const paths = await desktop.paths('video', folder);
+      for (const path of paths) await importFromPath(folder, path);
+    } catch (err) {
+      toast('选择文件失败：' + (err.message || String(err)) + '。请重试。', 'err', 7000);
+    } finally { pickLegacyProject.busy = false; }
+  }
+
   function showBusy(title, sub = '') {
     const v = $('#busyVeil'); if (!v) return;
     $('#busyTitle').textContent = title; $('#busySub').textContent = sub;
@@ -935,8 +992,8 @@
     } catch (e) { hideBusy(); toast('导入失败：' + e.message, 'err', 6500); }
   }
 
-  async function importFromPath(asFolder) {
-    const input = $('#pathInput'); const path = (input?.value || '').trim();
+  async function importFromPath(asFolder, selectedPath = null) {
+    const input = $('#pathInput'); const path = (selectedPath ?? input?.value ?? '').trim();
     if (!path) { toast('请先填写本机视频路径，例如 D:\\shipin', 'err'); return; }
     showBusy(asFolder ? '正在扫描并导入文件夹…' : '正在导入单个参考片…', path);
     try {
@@ -1196,7 +1253,8 @@
   function bindStaticEvents() {
     $('#brandHome')?.addEventListener('click', showWorkshop);
     $('#btnWorkshop')?.addEventListener('click', showWorkshop);
-    $('#btnPick')?.addEventListener('click', () => $('#fileRef')?.click());
+    $('#btnPick')?.addEventListener('click', () => pickLegacyProject(false));
+    $('#btnPickNativeFolder')?.addEventListener('click', () => pickLegacyProject(true));
     $('#fileRef')?.addEventListener('change', (e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) uploadProjectFile(f); });
     $('#btnImportFile')?.addEventListener('click', () => importFromPath(false));
     $('#btnImportFolder')?.addEventListener('click', () => importFromPath(true));
@@ -1239,7 +1297,7 @@
     if (tabBtn) { if (state.activeTab !== tabBtn.dataset.tab) { state.activeTab = tabBtn.dataset.tab; refreshInspector(); } return; }
     const el = e.target.closest('[data-action]'); if (!el) return;
     const act = el.dataset.action;
-    if (act === 'pick') { $('#fileRef')?.click(); return; }
+    if (act === 'pick') { pickLegacyProject(false); return; }
     if (act === 'open') { selectProject(el.dataset.pid); return; }
     if (act === 'back') { showHome(); return; }
     if (act === 'analyze') { startAnalyze(); return; }

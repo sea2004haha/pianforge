@@ -17,6 +17,20 @@ data/
 # Test and editor output
 tests/e2e_shots/
 tests/_e2e_server.log
+# Exploratory cuts / contact sheets / transcription dumps (not runtime inputs)
+template_library/
 *.log
 .DS_Store
 Thumbs.db
+
+# Desktop builds, installed test copies and local verification artifacts
+/dist/
+/desktop/obj/
+/desktop/*.exe
+/docs/Windows桌面版_安装与验收_*.md
+/docs/桌面版验收证据_*/
+# Private curated reference library (not published with source)
+/samples/curated_demo/
+/samples/workshop/curated/
+/docs/curated_templates.md
+/scripts/register_curated_templates.py

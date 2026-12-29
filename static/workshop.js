@@ -77,6 +77,8 @@
     busyGen: false,
     genError: '',
     scanning: false,
+    scanningBg: false,
+    picking: false,
     uploading: false,
     detail: null,
     sig: {},
@@ -196,6 +198,11 @@
     </button>
   </nav>
 
+  <div class="desktop-only pf-novice-guide" aria-label="初次使用操作指南">
+    <div><strong>① 导入参考片</strong><span>选视频或文件夹，原视频不移动</span></div>
+    <div><strong>② 选模板和新背景</strong><span>等待自动拆层就绪，再进入生成页</span></div>
+    <div><strong>③ 生成并保存</strong><span>成片库预览，保存到自己选择的位置</span></div>
+  </div>
   <!-- ============ 1. 模板库 ============ -->
   <section class="${panelClass('templates')}" data-panel="templates" role="tabpanel">
     <div class="ws-tools">
@@ -203,6 +210,10 @@
         <div class="ws-card-head">
           <div><span class="ws-kicker">01 · 登记模板</span><h3>导入参考短视频</h3></div>
           <span class="badge badge-muted">只引用，不复制</span>
+        </div>
+        <div class="desktop-only pf-native-actions">
+          <button id="wsPickTemplateFiles" class="btn btn-primary" type="button"><svg class="ic"><use href="#i-file"/></svg>选择参考视频</button>
+          <button id="wsPickTemplateFolder" class="btn btn-ghost" type="button"><svg class="ic"><use href="#i-folder"/></svg>选择文件夹</button>
         </div>
         <label class="ws-field">
           <span>本机文件夹或单个视频路径</span>
@@ -274,6 +285,10 @@
           <div class="ws-card-head">
             <div><span class="ws-kicker">02 · 新背景</span><h3>替换成哪个场景 <small id="wsSelBCount" class="ws-count"></small></h3></div>
             <label class="btn btn-ghost btn-sm ws-file-label">${ICON('upload', 'ic-sm')}上传背景<input id="wsBgFiles" type="file" accept="image/*,video/*" multiple hidden></label>
+          </div>
+          <div class="desktop-only pf-native-actions">
+            <button id="wsPickBgFiles" class="btn btn-primary btn-sm" type="button"><svg class="ic ic-sm"><use href="#i-file"/></svg>选择背景文件</button>
+            <button id="wsPickBgFolder" class="btn btn-ghost btn-sm" type="button"><svg class="ic ic-sm"><use href="#i-folder"/></svg>选择文件夹</button>
           </div>
           <div class="ws-inline-form">
             <input id="wsBgPath" class="text-input" type="text" placeholder="本机图片 / 视频 / 文件夹路径（多行可批量）" autocomplete="off" spellcheck="false">
@@ -608,7 +623,7 @@
         empty.classList.remove('hidden');
         const ovTotal = S.overview && S.overview.templates != null ? S.overview.templates : 0;
         if (!ovTotal && !S.search && !S.tplStatus) {
-          empty.innerHTML = `<div class="ws-empty-inner"><span class="ws-empty-ic">${ICON('film', 'ic-lg')}</span><b>模板库还是空的</b><p>在上方粘贴参考短视频文件夹路径，或直接上传视频；也可以一键载入预置的 6 个样例模板。</p><button class="btn btn-ghost btn-sm" type="button" data-action="load-demos">${ICON('spark', 'ic-sm')}检查预置样例</button></div>`;
+          empty.innerHTML = `<div class="ws-empty-inner"><span class="ws-empty-ic">${ICON('film', 'ic-lg')}</span><b>模板库还是空的</b><p>在上方选择视频 / 文件夹，或粘贴路径、上传视频；导入少量模板后会自动准备，无需重复拆层。</p><button class="btn btn-ghost btn-sm" type="button" data-action="load-demos">${ICON('spark', 'ic-sm')}检查预置样例</button></div>`;
         } else {
           empty.innerHTML = `<div class="ws-empty-inner"><span class="ws-empty-ic">${ICON('file', 'ic-lg')}</span><b>没有符合条件的模板</b><p>换个关键词或状态筛选试试；也可以清空筛选查看全部模板。</p><button class="btn btn-ghost btn-sm" type="button" data-action="clear-template-filter">清空筛选</button></div>`;
         }
@@ -1041,40 +1056,60 @@
   }
 
   // ------------------------------------------------------------ actions
-  async function scanTemplates() {
+  async function pickWorkshop(kind, folder) {
+    const desktop = window.PianforgeDesktopUI;
+    if (!desktop?.available() || S.picking) return;
+    S.picking = true;
+    try {
+      const paths = await desktop.paths(kind, folder);
+      if (!paths.length) return;
+      if (kind === 'background') await importBackgroundsPath(paths);
+      else await scanTemplates(paths);
+    } catch (e) {
+      toast('选择文件失败：' + (e.message || String(e)) + '。请重试。', 'err', 7000);
+    } finally { S.picking = false; }
+  }
+  async function scanTemplates(selectedPaths = null) {
     if (S.scanning) return;
     const pathEl = $('#wsImportPath');
-    const path = pathEl ? pathEl.value.trim() : '';
-    if (!path) { toast('请先填写参考视频所在的文件夹或文件路径', 'info'); return; }
+    const paths = selectedPaths || (pathEl?.value.trim() ? [pathEl.value.trim()] : []);
+    if (!paths.length) { toast('请先选择参考视频 / 文件夹，或填写本机路径', 'info'); return; }
     S.scanning = true;
     const btn = $('#wsScanBtn');
-    if (btn) { btn.disabled = true; btn.innerHTML = `<span class="spin"></span>扫描登记中…`; }
+    if (btn) { btn.disabled = true; btn.textContent = '扫描登记中…'; }
     try {
       const recursive = $('#wsRecursive') ? $('#wsRecursive').checked : true;
-      const autoPrepare = $('#wsAutoPrepare') ? $('#wsAutoPrepare').checked : true;
-      const res = await api('/api/workshop/templates/import_path', { method: 'POST', body: { path, recursive, auto_prepare: autoPrepare } });
-      const added = Number(res.added) || 0, skipped = Number(res.skipped) || 0, scanned = Number(res.scanned) || 0;
+      const autoPrepare = (paths.length <= 20) && ($('#wsAutoPrepare') ? $('#wsAutoPrepare').checked : true);
+      let added = 0, skipped = 0, scanned = 0;
+      const notes = [], errors = [];
+      if (paths.length > 20) notes.push('本次选择超过20个源，导入后请分批准备模板。');
+      for (const path of paths) {
+        try {
+          const res = await api('/api/workshop/templates/import_path', {method:'POST', body:{path,recursive,auto_prepare:autoPrepare}});
+          added += Number(res.added) || 0;
+          skipped += Number(res.skipped) || 0;
+          scanned += Number(res.scanned) || 0;
+          if (res.note) notes.push(res.note);
+          if (selectedPaths) for (const id of (res.added_ids || [])) S.selT.add(id);
+        } catch (err) { errors.push(err.message || String(err)); }
+      }
+      if (errors.length) toast('有 ' + errors.length + ' 项未导入：' + errors[0] + '。可以重新选择失败文件重试。', 'err', 8000);
+      if (errors.length === paths.length) return;
+      const note = notes.length ? '。' + notes.join('；') : '';
       if (added > 0) {
-        S.sortNew = true;
-        S.tplStatus = '';
-        S.search = '';
-        S.limit = 24;
+        S.sortNew = true; S.tplStatus = ''; S.search = ''; S.limit = 24;
         const sortEl = $('#wsSortNew'); if (sortEl) sortEl.checked = true;
         const st = $('#wsTplStatus'); if (st) st.value = '';
         const sr = $('#wsSearchInput'); if (sr) sr.value = '';
-        let msg = `已登记 ${added} 条模板，跳过已登记 ${skipped} 条（共扫描 ${scanned} 个视频）`;
-        if (res.note) msg += `。${res.note}`;
-        toast(msg, 'ok', 6500);
+        toast('已登记 ' + added + ' 条模板，跳过已登记 ' + skipped + ' 条（共扫描 ' + scanned + ' 个视频）' + note, 'ok', 6500);
       } else {
-        toast(`扫描了 ${scanned} 个视频，没有新增（跳过已登记 ${skipped} 条）${res.note ? '。' + res.note : ''}`, 'info', 5500);
+        toast('扫描了 ' + scanned + ' 个视频，没有新增（跳过已登记 ' + skipped + ' 条）' + note, 'info', 5500);
       }
       await loadAll();
-    } catch (e) {
-      toast('登记失败：' + (e.message || String(e)), 'err', 7000);
     } finally {
       S.scanning = false;
       const b2 = $('#wsScanBtn');
-      if (b2) { b2.disabled = false; b2.innerHTML = `${ICON('folder')}扫描并登记`; }
+      if (b2) { b2.disabled = false; b2.innerHTML = ICON('folder') + '扫描并登记'; }
     }
   }
 
@@ -1160,28 +1195,32 @@
     }
   }
 
-  async function importBackgroundsPath() {
+  async function importBackgroundsPath(selectedPaths = null) {
+    if (S.scanningBg) return;
     const input = $('#wsBgPath');
     const raw = input ? input.value : '';
-    const paths = raw.split(/\r?\n/).map((s) => s.trim().replace(/^"|"$/g, '')).filter(Boolean);
-    if (!paths.length) { toast('请先填写图片、视频或文件夹路径', 'info'); return; }
+    const paths = selectedPaths || raw.split(/\r?\n/).map(s => s.trim().replace(/^"|"$/g, '')).filter(Boolean);
+    if (!paths.length) { toast('请先选择背景文件 / 文件夹，或填写本机路径', 'info'); return; }
+    S.scanningBg = true;
     const btn = $('#wsBgImportPathBtn');
     if (btn) btn.disabled = true;
     let added = 0, failed = [];
     try {
       for (const p of paths) {
         try {
-          const res = await api('/api/workshop/backgrounds/import_path', { method: 'POST', body: { path: p } });
+          const res = await api('/api/workshop/backgrounds/import_path', {method:'POST', body:{path:p}});
           added += Number(res.added) || 0;
+          if (selectedPaths) for (const item of (res.items || [])) if (item.id) S.selB.add(item.id);
         } catch (e) { failed.push(e.message || String(e)); }
       }
       if (added > 0) {
         if (input) input.value = '';
-        toast(`已添加 ${added} 个背景素材`, 'ok');
+        toast('已添加 ' + added + ' 个背景素材', 'ok');
       }
-      if (failed.length) toast(`有 ${failed.length} 条路径未导入：${failed[0]}`, 'err', 6500);
+      if (failed.length) toast('有 ' + failed.length + ' 条路径未导入：' + failed[0] + '。可重新选择这些文件重试。', 'err', 7500);
       await loadAll();
     } finally {
+      S.scanningBg = false;
       if (btn) btn.disabled = false;
     }
   }
@@ -1291,6 +1330,10 @@
     }
 
     if (el.closest('#wsRefreshBtn')) { refreshNow(); return; }
+    if (el.closest('#wsPickTemplateFiles')) { pickWorkshop('video', false); return; }
+    if (el.closest('#wsPickTemplateFolder')) { pickWorkshop('video', true); return; }
+    if (el.closest('#wsPickBgFiles')) { pickWorkshop('background', false); return; }
+    if (el.closest('#wsPickBgFolder')) { pickWorkshop('background', true); return; }
     if (el.closest('#wsScanBtn')) { scanTemplates(); return; }
     if (el.closest('#wsLoadMoreBtn')) {
       if (S.limit < S.tplTotal) { S.limit = Math.min(S.tplTotal, S.limit + 24); loadAll(); }

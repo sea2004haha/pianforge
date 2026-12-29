@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from engine import imwrite_unicode, probe
 from engine.template import matte_backend_info, read_background
 from engine.template_pack import load_pack
+from engine.storage import DiskSpaceError, estimate_prepare, estimate_render, require_space
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSHOP_DIR = Path(os.environ.get("PIANFORGE_WORKSHOP", str(ROOT / "data" / "workshop")))
@@ -62,9 +63,23 @@ def _now() -> float:
 
 def _atomic_write(path: Path, data: Any):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".{threading.get_ident()}.tmp")
+    # Windows: 另一个线程/进程短暂读取目标文件时 os.replace 会抛 PermissionError。
+    # 临时文件必须带 pid+线程+时间戳，避免多线程写同一目标时互相覆盖临时文件；
+    # 替换失败则退避重试（读方只是毫秒级读取）。
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    for attempt in range(40):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 39:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+            time.sleep(0.03)
 
 
 def _read_json(path: Path, default: Any):
@@ -414,6 +429,8 @@ class WorkshopService:
                 if not t:
                     return
                 video = t["source_path"]
+                if os.environ.get("PIANFORGE_DESKTOP") == "1":
+                    require_space(self.root, estimate_prepare(t.get("size") or 0), "准备模板")
                 t.update(status="extracting", progress=1.0, stage="启动首帧与叠加层分析…", error=None, updated_at=_now())
                 self._save_templates()
             cmd = [sys.executable, "-m", "engine.workshop_worker", "--mode", "extract",
@@ -657,6 +674,11 @@ class WorkshopService:
             total = len(templates) * len(bgs)
             if total > MAX_BATCH_ITEMS:
                 raise HTTPException(400, f"单次最多生成 {MAX_BATCH_ITEMS} 条（本次选择 {len(templates)}×{len(bgs)}={total} 条）。请分批生成。")
+            if os.environ.get("PIANFORGE_DESKTOP") == "1":
+                try:
+                    require_space(self.root, sum(estimate_render(t.get("duration"), len(bgs)) for t in templates), "批量生成")
+                except DiskSpaceError as exc:
+                    raise HTTPException(507, str(exc)) from exc
             try:
                 mv = float(DEFAULT_MOTION if motion is None else motion)
             except Exception:
@@ -758,6 +780,8 @@ class WorkshopService:
             self._refresh_job(j, save=True)
 
         try:
+            if os.environ.get("PIANFORGE_DESKTOP") == "1":
+                require_space(self.root, estimate_render(t.get("duration")), "生成成片")
             cmd = [sys.executable, "-m", "engine.workshop_worker", "--mode", "render",
                    "--spec", str(spec_path), "--progress", str(progress_path), "--result", str(result_path)]
             env = dict(os.environ); env["PYTHONIOENCODING"] = "utf-8"; env["PYTHONUNBUFFERED"] = "1"

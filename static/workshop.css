@@ -352,3 +352,23 @@
   .ws-page,.ws-tab,.ws-template-card,.ws-output-card,.ws-bg-card,.ws-bg-thumb{transition:none;animation:none}
   .ws-live-dot,.ws-ji-dot,.pulse{animation:none}
 }
+
+
+/* Native desktop controls are absent in the browser workflow. */
+.desktop-only { display: none !important; }
+.desktop-mode .pf-native-actions { display: flex !important; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 10px; }
+.desktop-mode .pf-novice-guide {
+  display: grid !important;
+  grid-template-columns: repeat(3,minmax(0,1fr));
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  border-radius: 13px;
+  border: 1px solid rgba(238,150,85,.28);
+  background: rgba(238,150,85,.065);
+}
+.pf-novice-guide div { display: flex; flex-direction: column; gap: 5px; padding: 3px 8px; }
+.pf-novice-guide strong { font-size: 13px; font-weight: 700; color: var(--text,#fff); }
+.pf-novice-guide span { font-size: 12px; line-height: 1.5; color: var(--muted,#b7abbf); }
+a[data-saving] { opacity: .65; pointer-events: none; }
+@media (max-width:850px) { .desktop-mode .pf-novice-guide { grid-template-columns: 1fr; gap: 2px; } }

@@ -7,6 +7,7 @@ is shared by ``scripts/bootstrap.py`` (pre-launch setup), the web API
 from __future__ import annotations
 
 import copy
+import functools
 import hashlib
 import importlib
 import importlib.metadata
@@ -73,6 +74,7 @@ MODELS = {
 }
 
 FFMPEG_WIN_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+FFMPEG_WIN_CHECKSUM_URL = FFMPEG_WIN_URL + ".sha256"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -186,10 +188,21 @@ def model_path(key: str, base_models_dir: Path | None = None) -> Path:
     return folder / MODELS[key]["filename"]
 
 
+@functools.lru_cache(maxsize=24)
+def _cached_model_hash(path: str, size: int, mtime_ns: int, ctime_ns: int) -> str:
+    # Stat values make reuse safe for ordinary file replacement/edit; avoid
+    # hashing a 214 MiB model on every health/UI poll.
+    return sha256_file(Path(path))
+
+
 def model_available(key: str, base_models_dir: Path | None = None) -> bool:
     path = model_path(key, base_models_dir)
     try:
-        return path.is_file() and path.stat().st_size == MODELS[key]["size"]
+        stat = path.stat()
+        expected = MODELS[key]
+        return (path.is_file() and stat.st_size == expected["size"]
+                and _cached_model_hash(str(path.resolve()), stat.st_size,
+                                       stat.st_mtime_ns, stat.st_ctime_ns) == expected["sha256"])
     except OSError:
         return False
 
@@ -251,11 +264,22 @@ def environment_report(base_models_dir: Path | None = None, base_tools_dir: Path
             "name": model["name"], "detail": model["detail"],
             "ok": ok, "version": f"{model['size'] / 1048576:.0f} MB" if ok else "",
             "path": str(path) if ok else "", "installable": True,
-            "error": "" if ok else "模型文件缺失或大小不符",
+            "error": "" if ok else "模型文件缺失或 SHA-256 完整性校验失败",
         })
 
+    group_defs = list(GROUPS)
+    if os.environ.get("PIANFORGE_DESKTOP") == "1":
+        from scripts import desktop_prepare as dprep
+        group_defs.append({"id": "caches", "title": "完整拆解所需模型",
+                           "description": "可选：文字识别、语音转写和手动抠图模型缓存；缺失时可一键下载。安装器会实际加载、复检。", "required": False})
+        for key, name in dprep.CACHE_LABELS.items():
+            ok = dprep.cache_status(key)
+            items.append({"id": f"cache:{key}", "kind": "cache", "key": key, "group": "caches",
+                          "name": name, "detail": "本地模型缓存（离线检测）", "ok": ok,
+                          "version": "已缓存" if ok else "", "path": "", "installable": True,
+                          "error": "" if ok else "完整功能需要此模型；可重新安装缺失模型"})
     groups = []
-    for meta in GROUPS:
+    for meta in group_defs:
         grouped = [it for it in items if it["group"] == meta["id"]]
         for it in grouped:
             it["required"] = bool(meta["required"])
@@ -296,11 +320,15 @@ def run_pip_install(specs: list[str], log=None, index_url: str | None = None, ti
     """Run pip in the current interpreter and stream its output to ``log``."""
     if not specs:
         return True
-    cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--progress-bar", "off"]
+    cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+           "--progress-bar", "off", "--timeout", "30", "--retries", "2"]
     if index_url:
         cmd += ["--index-url", index_url]
     cmd += list(specs)
-    _emit(log, "$ " + " ".join(cmd))
+    shown = list(cmd)
+    if "--index-url" in shown:
+        shown[shown.index("--index-url") + 1] = "<configured index>"
+    _emit(log, "$ " + " ".join(shown))
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
     try:
@@ -311,15 +339,30 @@ def run_pip_install(specs: list[str], log=None, index_url: str | None = None, ti
     except Exception as exc:
         _emit(log, f"[FAIL] 无法启动 pip：{exc}")
         return False
+    # A blocking stdout iterator before wait() made the timeout ineffective
+    # when pip hung without emitting a line. Drain concurrently with the timer.
+    def drain_output():
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                _emit(log, line)
+        except (OSError, ValueError):
+            pass
+
+    reader = threading.Thread(target=drain_output, daemon=True, name="pianforge-pip-log")
+    reader.start()
     try:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            _emit(log, line)
         code = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill()
-        _emit(log, f"[FAIL] pip 安装超时（{timeout:.0f}s）")
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        reader.join(timeout=1)
+        _emit(log, f"[FAIL] pip 安装超时（{timeout:g}s）；请检查网络、磁盘空间后重试")
         return False
+    reader.join(timeout=2)
     if code == 0:
         importlib.invalidate_caches()
         _emit(log, "[ok] Python 组件安装完成")
@@ -374,26 +417,32 @@ def install_models(keys: list[str] | None = None, base_models_dir: Path | None =
             continue
         expected = MODELS[key]
         target = folder / expected["filename"]
-        if model_available(key, folder):
+        if target.is_file():
             ok, info = verify_model(key, target)
             if ok:
                 _emit(log, f"[ok] {expected['name']} 已存在：{target}")
                 continue
             _emit(log, f"[warn] {expected['name']} 已存在但校验失败（{info}），重新下载")
-            target.unlink(missing_ok=True)
         _emit(log, f"正在下载 {expected['name']}（{expected['size'] / 1048576:.0f} MB）…")
+        # Never replace a live model until the complete candidate is verified.
+        candidate = target.with_name(f"{target.name}.{uuid.uuid4().hex}.download")
         try:
-            _download_file(expected["url"], target, log=log, expected_size=expected["size"])
-            ok, info = verify_model(key, target)
+            _download_file(expected["url"], candidate, log=log, expected_size=expected["size"])
+            ok, info = verify_model(key, candidate)
             if not ok:
-                target.unlink(missing_ok=True)
                 _emit(log, f"[FAIL] {expected['name']} 校验失败：{info}")
                 all_ok = False
                 continue
+            candidate.replace(target)
             _emit(log, f"[ok] {expected['name']} 下载并校验完成（SHA-256 {info[:12]}…）")
         except Exception as exc:
-            _emit(log, f"[FAIL] {expected['name']} 下载失败：{exc}")
+            _emit(log, f"[FAIL] {expected['name']} 下载失败：{exc}；检查网络后重试")
             all_ok = False
+        finally:
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
     return all_ok
 
 
@@ -421,6 +470,20 @@ def _extract_ffmpeg_archive(zip_path: Path, base_tools_dir: Path, log=None) -> l
     return [bin_dir / name for name in sorted(found)]
 
 
+def _ffmpeg_expected_checksum() -> str:
+    """The build publisher's HTTPS checksum for exactly the downloaded ZIP."""
+    req = urllib.request.Request(FFMPEG_WIN_CHECKSUM_URL,
+                                 headers={"User-Agent": "PianForge-installer/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as response:
+        raw = response.read(4097)
+    if len(raw) > 4096:
+        raise RuntimeError("FFmpeg SHA-256 校验文件异常")
+    match = re.search(r"\b[0-9a-fA-F]{64}\b", raw.decode("ascii", "replace"))
+    if not match:
+        raise RuntimeError("FFmpeg 官方 SHA-256 校验文件不可识别")
+    return match.group(0).lower()
+
+
 def install_ffmpeg(base_tools_dir: Path | None = None, log=None) -> bool:
     """Windows: download a static FFmpeg essentials build into tools dir."""
     if os.name != "nt":
@@ -432,7 +495,11 @@ def install_ffmpeg(base_tools_dir: Path | None = None, log=None) -> bool:
     archive_path = download_dir / "ffmpeg-essentials.zip"
     _emit(log, f"正在下载 FFmpeg 静态包（约 100MB）：{FFMPEG_WIN_URL}")
     try:
+        expected_hash = _ffmpeg_expected_checksum()
         _download_file(FFMPEG_WIN_URL, archive_path, log=log, timeout=180)
+        if sha256_file(archive_path) != expected_hash:
+            raise RuntimeError("FFmpeg 下载与发布方 SHA-256 不符；请重试")
+        _emit(log, "[ok] FFmpeg ZIP 发布方 SHA-256 校验通过")
         _extract_ffmpeg_archive(archive_path, folder, log=log)
         ffmpeg = folder / "ffmpeg" / "bin" / "ffmpeg.exe"
         ffprobe = folder / "ffmpeg" / "bin" / "ffprobe.exe"
@@ -548,14 +615,14 @@ class InstallManager:
             job.update(status="running", stage="准备安装", started_at=time.time())
         self._log(job_id, "开始自动安装缺失组件：" + "、".join(x["name"] for x in plan))
         phases: list[tuple[str, list[dict]]] = []
-        for kind, label in (("package", "安装 Python 组件"), ("tool", "安装媒体工具 FFmpeg"), ("model", "下载本地 AI 模型")):
+        for kind, label in (("package", "安装 Python 组件"), ("tool", "安装媒体工具 FFmpeg"), ("model", "下载本地 AI 模型"), ("cache", "下载完整拆解模型")):
             subset = [x for x in plan if x["kind"] == kind]
             if subset:
                 phases.append((kind, subset))
         errors: list[str] = []
         try:
             for index, (kind, subset) in enumerate(phases):
-                stage = {"package": "安装 Python 组件", "tool": "安装媒体工具 FFmpeg", "model": "下载本地 AI 模型"}[kind]
+                stage = {"package": "安装 Python 组件", "tool": "安装媒体工具 FFmpeg", "model": "下载本地 AI 模型", "cache": "下载完整拆解模型"}[kind]
                 with self._lock:
                     self._jobs[job_id]["stage"] = stage
                 self._log(job_id, f"—— {stage}（{index + 1}/{len(phases)}）——")
@@ -569,9 +636,21 @@ class InstallManager:
                             self._refresh_callback()
                         except Exception as exc:
                             self._log(job_id, f"[warn] 刷新媒体工具路径失败：{exc}")
-                else:
+                elif kind == "model":
                     ok = install_models([x["key"] for x in subset], base_models_dir=self._base_models_dir,
                                         log=lambda line: self._log(job_id, line))
+                else:
+                    from scripts import desktop_prepare as dprep
+                    results = []
+                    for entry in subset:
+                        # The model subprocess owns download/inference, and its
+                        # output stays in the installer/server log. UI gets
+                        # meaningful phase boundaries even when downloads are long.
+                        self._log(job_id, "正在下载并复检：" + entry["name"])
+                        loaded = dprep.prepare_cache(entry["key"])
+                        results.append(loaded)
+                        self._log(job_id, ("[ok] " if loaded else "[FAIL] ") + entry["name"])
+                    ok = all(results)
                 if not ok:
                     errors.append(stage)
                 with self._lock:

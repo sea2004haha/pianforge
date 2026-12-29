@@ -1,8 +1,9 @@
 """片炉 PianForge · 预制快渲层（Template Pack）
 
 参考片只需做一次重活：背景引导抠像（BGM HD）把每一帧的「后加叠加层」烘成
-带透明度的无损 RGBA 前景视频（foreground.mkv，FFV1 无损），连同原音轨一起
-存进模板目录的 ``pack/``。之后换任意背景不再逐帧跑模型，只做透明合成：
+带透明度的 RGBA 前景视频（默认 foreground.mkv，FFV1 无损；可选紧凑的
+foreground.webm，VP9 alpha），连同原音轨一起存进模板目录的 ``pack/``。
+之后换任意背景不再逐帧跑模型，只做透明合成：
 
     out = background * (1 - alpha) + foreground * alpha
 
@@ -21,6 +22,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -67,9 +69,20 @@ def load_pack(template_dir: str | Path) -> dict | None:
 
 def _atomic_json(path: Path, data: dict):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    for attempt in range(40):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 39:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+            time.sleep(0.03)
 
 
 def _read_exact(stream, n: int) -> bytes:
@@ -107,10 +120,12 @@ def _extract_audio(source_video: Path, pdir: Path, has_audio: bool, codec: str |
 
 def bake_pack(template_dir: str | Path, source_video: str | Path, *, src_meta: dict | None = None,
               clean_path: str | Path | None = None, progress=None) -> dict:
-    """一次性把整条模板烘成 RGBA 透明前景层 + 音轨（FFV1 无损，体积换速度）。
+    """一次性把整条模板烘成 RGBA 透明前景层 + 音轨。
 
     烘层沿用与实时渲染完全相同的 BGM HD + 清晰叠加层回贴逻辑；首帧 alpha=0，
     未变化像素 alpha=0（改背景时严格输出新底图），被回贴的清晰字幕/贴纸 alpha=1。
+    默认写 FFV1 无损层；设 ``PIANFORGE_PACK_CODEC=vp9`` 改用 VP9 alpha 压缩，
+    体积约为 FFV1 的 5%，适合批量常驻的模板库（``PIANFORGE_PACK_CRF`` 默认 16）。
     """
     template_dir = Path(template_dir); source_video = Path(source_video)
     clean_path = Path(clean_path) if clean_path else template_dir / "clean.jpg"
@@ -136,13 +151,25 @@ def bake_pack(template_dir: str | Path, source_video: str | Path, *, src_meta: d
         raise RuntimeError("无法打开模板源视频")
     total_hint = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     total_est = max(1, total_hint if total_hint > 0 else int(round(duration * fps)))
-    fg_name = "foreground.mkv"
-    fg_tmp = pdir / ("foreground.tmp." + str(os.getpid()) + ".mkv")
+    compact = str(os.environ.get("PIANFORGE_PACK_CODEC", "")).strip().lower() in ("vp9", "vp9_alpha", "webm")
+    if compact:
+        fg_name = "foreground.webm"
+        fg_codec = "vp9_alpha"
+        crf = max(8, min(40, int(os.environ.get("PIANFORGE_PACK_CRF", "16"))))
+        cpu_used = max(0, min(8, int(os.environ.get("PIANFORGE_PACK_CPU", "3"))))
+        fg_tmp = pdir / ("foreground.tmp." + str(os.getpid()) + ".webm")
+        venc = ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "0", "-crf", str(crf),
+                "-deadline", "good", "-cpu-used", str(cpu_used), "-row-mt", "1", "-auto-alt-ref", "0"]
+    else:
+        fg_name = "foreground.mkv"
+        fg_codec = "ffv1_bgra"
+        fg_tmp = pdir / ("foreground.tmp." + str(os.getpid()) + ".mkv")
+        venc = ["-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "4", "-slicecrc", "1", "-pix_fmt", "bgra"]
     fg_final = pdir / fg_name
     cmd = [FFMPEG, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgra", "-s", f"{W}x{H}",
-           "-r", f"{fps:.6f}", "-i", "-", "-map", "0:v:0", "-c:v", "ffv1", "-level", "3",
-           "-g", "1", "-slices", "4", "-slicecrc", "1", "-pix_fmt", "bgra", str(fg_tmp)]
+           "-r", f"{fps:.6f}", "-i", "-", "-map", "0:v:0", *venc, str(fg_tmp)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    encode_note = "压缩封装透明层" if compact else "无损封装透明层"
     frames_done = 0
     layer = np.empty((H, W, 4), dtype=np.uint8)
 
@@ -203,14 +230,14 @@ def bake_pack(template_dir: str | Path, source_video: str | Path, *, src_meta: d
         except Exception: pass
         raise RuntimeError("快渲层编码失败：" + err[-700:])
     os.replace(fg_tmp, fg_final)
-    _emit(progress, 0.94, "预制快渲层 · 封装原音轨…")
+    _emit(progress, 0.94, f"预制快渲层 · {encode_note}…")
     audio_name, audio_codec = _extract_audio(source_video, pdir, bool(src_meta.get("has_audio")),
                                              src_meta.get("audio_codec"))
     meta = {
         "schema": PACK_SCHEMA,
         "width": W, "height": H, "fps": round(fps, 6), "frames": frames_done,
         "duration": round(duration, 3),
-        "foreground": fg_name, "foreground_codec": "ffv1_bgra", "foreground_bytes": fg_final.stat().st_size,
+        "foreground": fg_name, "foreground_codec": fg_codec, "foreground_bytes": fg_final.stat().st_size,
         "has_audio": bool(src_meta.get("has_audio")), "audio_file": audio_name, "audio_codec": audio_codec,
         "matting_mode": "background_matting", "source_video": str(source_video),
         "baked_at": time.time(), "bake_seconds": round(time.time() - t0, 2),
@@ -252,7 +279,10 @@ def render_pack(template_dir: str | Path, background_path: str | Path, output_pa
     enc_cmd += _ffmpeg_audio_args({"has_audio": has_audio, "audio_codec": audio_codec})
     enc_cmd += ["-movflags", "+faststart", str(out_tmp)]
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    dec = subprocess.Popen([FFMPEG, "-v", "error", "-i", str(fg), "-f", "rawvideo", "-pix_fmt", "bgra", "-"],
+    # WebM alpha 存在 BlockAdditional 边数据里；必须显式指定 libvpx-vp9 解码器，
+    # FFmpeg 自动选的解码器会忽略 alpha（背景被旧画面盖住）。
+    dec_codec = ["-c:v", "libvpx-vp9"] if str(meta.get("foreground_codec", "")).startswith("vp9") or fg.suffix.lower() == ".webm" else []
+    dec = subprocess.Popen([FFMPEG, "-v", "error", *dec_codec, "-i", str(fg), "-f", "rawvideo", "-pix_fmt", "bgra", "-"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     motion = max(0.0, min(0.2, float(motion or 0.0)))
     frame_bytes = W * H * 4

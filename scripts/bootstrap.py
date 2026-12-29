@@ -94,7 +94,11 @@ def _health(port: int, timeout: float = 1.5) -> dict | None:
     try:
         # 本机探测不走系统 HTTP 代理（有些代理环境会让 127.0.0.1 请求失败）。
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(url, timeout=timeout) as response:
+        headers = {}
+        if os.environ.get("PIANFORGE_DESKTOP") == "1" and os.environ.get("PIANFORGE_DESKTOP_TOKEN"):
+            headers["X-PianForge-Desktop"] = os.environ["PIANFORGE_DESKTOP_TOKEN"]
+        request = urllib.request.Request(url, headers=headers)
+        with opener.open(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8", "replace"))
     except Exception:
         return None
@@ -177,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
         health = _health(port)
         if health and "PianForge" in str(health.get("name", "")):
             log(f"\n片炉已在运行：{base_url}")
-            if not args.no_browser and not args.no_browser_env():
+            if not args.no_browser and not no_browser_env():
                 webbrowser.open(base_url)
             return 0
         log(f"\n[FAIL] 端口 {port} 已被其他程序占用。请关闭占用程序，或用 `--port 8766` 换一个端口。")
@@ -212,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         log(f"[ok] 片炉已启动：{base_url}")
         log("  · 在打开的浏览器页面左侧点击「运行组件」可随时复检、补装缺失项。")
         log("  · 保持本窗口开启；按 Ctrl+C 可停止本地服务。")
-        if not args.no_browser and not args.no_browser_env():
+        if not args.no_browser and not no_browser_env():
             try:
                 webbrowser.open(base_url)
             except Exception as exc:

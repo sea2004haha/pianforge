@@ -1,6 +1,7 @@
 """片炉 PianForge · 本地 Web 服务（FastAPI）"""
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -12,9 +13,9 @@ import traceback
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -39,7 +40,26 @@ JOBS_LOCK = threading.Lock()
 ANALYZE_LOCK = threading.Lock()  # OCR / ASR / 分割模型是进程级缓存，拆解任务串行执行更稳
 
 app = FastAPI(title="片炉 PianForge", version="0.2.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+if os.environ.get("PIANFORGE_DESKTOP") != "1":
+    # Legacy source/browser mode is unchanged. Installed desktop is private
+    # to the owning app's WebView; all resources require the ephemeral token.
+    app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+
+@app.middleware("http")
+async def desktop_access(request: Request, call_next):
+    if os.environ.get("PIANFORGE_DESKTOP") == "1":
+        expected_host = "127.0.0.1:" + os.environ.get("PIANFORGE_PORT", "8765")
+        expected_token = os.environ.get("PIANFORGE_DESKTOP_TOKEN", "")
+        provided_token = request.headers.get("X-PianForge-Desktop", "")
+        origin = request.headers.get("Origin")
+        correct_token = bool(expected_token) and hmac.compare_digest(
+            expected_token.encode("utf-8"), provided_token.encode("utf-8"))
+        if (request.headers.get("Host") != expected_host or
+                (origin is not None and origin != "http://" + expected_host) or
+                request.headers.get("Sec-Fetch-Site") == "cross-site" or not correct_token):
+            return JSONResponse({"detail": "仅允许片炉桌面应用访问"}, status_code=403)
+    return await call_next(request)
 app.mount("/media", StaticFiles(directory=str(DATA_DIR)), name="media")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 app.mount("/workshop_media", StaticFiles(directory=str(workshop_api.WORKSHOP_DIR)), name="workshop_media")
