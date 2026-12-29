@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+import hmac
 import json
 import os
 import re
@@ -19,11 +20,12 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
 import cv2
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
@@ -31,6 +33,8 @@ from engine import imwrite_unicode, probe
 from engine.template import matte_backend_info, read_background
 from engine.template_pack import load_pack
 from engine.storage import DiskSpaceError, estimate_prepare, estimate_render, require_space
+from engine.workshop_paths import check_destination_length, check_path_components, validate_destination
+from engine.output_export import ExportManager, copy_output, _guard_directories
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKSHOP_DIR = Path(os.environ.get("PIANFORGE_WORKSHOP", str(ROOT / "data" / "workshop")))
@@ -123,9 +127,37 @@ class BackgroundPathReq(BaseModel):
     path: str
 
 
+class StorageReq(BaseModel):
+    template_dir: str | None = None
+    output_dir: str | None = None
+
+
+class ExportItemReq(BaseModel):
+    job_id: str
+    idx: int = Field(gt=0)
+
+
+class ExportReq(BaseModel):
+    items: list[ExportItemReq] = Field(min_length=1, max_length=600)
+    directory: str
+
+
+def _desktop_only(request: Request):
+    host = "127.0.0.1:" + os.environ.get("PIANFORGE_PORT", "8765")
+    token = os.environ.get("PIANFORGE_DESKTOP_TOKEN", "")
+    provided = request.headers.get("X-PianForge-Desktop", "")
+    origin = request.headers.get("Origin")
+    if (os.environ.get("PIANFORGE_DESKTOP") != "1" or not token
+            or not hmac.compare_digest(token.encode("utf-8"), provided.encode("utf-8"))
+            or request.headers.get("Host") != host
+            or (origin is not None and origin != "http://" + host)
+            or request.headers.get("Sec-Fetch-Site") == "cross-site"):
+        raise HTTPException(403, "仅允许片炉桌面应用操作存储及批量导出")
+
+
 class WorkshopService:
     def __init__(self, root: Path | None = None, *, seed: bool | None = None):
-        self.root = Path(root or WORKSHOP_DIR)
+        self.root = Path(root or WORKSHOP_DIR).absolute()
         self.root.mkdir(parents=True, exist_ok=True)
         self.templates_dir = self.root / "templates"
         self.jobs_dir = self.root / "jobs"
@@ -141,6 +173,14 @@ class WorkshopService:
         self.jobs: list[dict] = []
         self._prep_running: set[str] = set()
         self._gen_running: set[tuple[str, int]] = set()
+        self.settings_file = self.root / "storage_settings.json"
+        saved = _read_json(self.settings_file, {})
+        self.storage_settings = {
+            key: (saved.get(key) if isinstance(saved, dict) and isinstance(saved.get(key), str) else "")
+            for key in ("template_dir", "output_dir")
+        }
+        self.export_manager = ExportManager()
+        self._export_jobs: dict[str, set[str]] = {}
         self._load()
         self.gen_pool = ThreadPoolExecutor(max_workers=GEN_CONCURRENCY, thread_name_prefix="pf-gen")
         self.prep_pool = ThreadPoolExecutor(max_workers=PREP_CONCURRENCY, thread_name_prefix="pf-prep")
@@ -165,6 +205,196 @@ class WorkshopService:
                 threading.Thread(target=self._later_prepare, args=(pending_demo,), daemon=True).start()
 
     # ------------------------------------------------------------------ storage
+    def _protected_destination(self, p: Path) -> None:
+        """Reject app code, managed data, model, runtime and system paths."""
+        app = ROOT.resolve()
+        # Choosing an ancestor of the app/workshop (e.g. the disk root) is
+        # ambiguous. Encourage an ordinary, dedicated folder instead.
+        if app.is_relative_to(p) or self.root.resolve().is_relative_to(p):
+            raise ValueError("请选择独立文件夹，不要选择程序或工作坊的上级目录")
+        protected = [self.root.resolve(), *(app / name for name in (
+            "engine", "scripts", "static", "models", "data", "desktop",
+            "tests", "dist", ".git")), Path(sys.prefix), Path(sys.base_prefix)]
+        # Installed app's sibling runtime/cache directories are private.
+        if app.name.lower() == "app":
+            protected += [app, *(app.parent / name for name in (
+                "runtime", "models", "tools", "cache", "logs", "data"))]
+        for key in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)",
+                    "ProgramData", "PIANFORGE_MODELS", "PIANFORGE_TOOLS",
+                    "PIANFORGE_DATA", "HF_HOME", "U2NET_HOME", "PADDLE_PDX_CACHE_HOME",
+                    "NUMBA_CACHE_DIR", "TORCH_HOME", "XDG_CACHE_HOME"):
+            value = os.environ.get(key)
+            if value and Path(value).is_absolute():
+                protected.append(Path(value))
+        for protected_path in protected:
+            try:
+                q = protected_path.resolve()
+                if p.is_relative_to(q) or q.is_relative_to(p):
+                    raise ValueError(f"不可将素材或导出目录设置在程序、模型或系统目录：{q}")
+            except OSError:
+                continue
+
+    def _external_dir(self, path: Path | str, *, writable: bool = True,
+                      forbid_assets: bool = False) -> Path:
+        check_destination_length(path)
+        p = check_path_components(path)
+        if not p.is_dir():
+            raise ValueError(f"请选择存在的文件夹：{p}")
+        self._protected_destination(p)
+        if forbid_assets:
+            for t in self.templates:
+                if t.get("asset_custom") and isinstance(t.get("asset_dir"), str):
+                    raw = Path(t["asset_dir"])
+                    if raw.is_absolute() and p.is_relative_to(raw):
+                        raise ValueError("不能把保存位置设为已有模板的专属素材文件夹")
+        return validate_destination(p) if writable else p
+
+    @staticmethod
+    def _free_bytes(path: Path) -> int | None:
+        try:
+            return shutil.disk_usage(check_path_components(path)).free
+        except (OSError, ValueError):
+            return None
+
+    def storage_view(self) -> dict:
+        with self.lock:
+            t = self.storage_settings["template_dir"]
+            o = self.storage_settings["output_dir"]
+            template = Path(t) if t else self.templates_dir
+            output = Path(o) if o else self.jobs_dir
+            return {
+                "template_dir": str(template), "output_dir": o,
+                "default_template_dir": str(self.templates_dir), "default_output_dir": str(self.jobs_dir),
+                "template_custom": bool(t), "output_custom": bool(o),
+                "template_free_bytes": self._free_bytes(template), "output_free_bytes": self._free_bytes(output),
+            }
+
+    def update_storage(self, changes: dict) -> dict:
+        """Only mutate explicitly provided preferences, never move existing assets."""
+        with self.lock:
+            values = dict(self.storage_settings)
+            try:
+                for key, default in (("template_dir", self.templates_dir), ("output_dir", self.jobs_dir)):
+                    if key not in changes:
+                        continue
+                    text = (changes[key] or "").strip()
+                    if not text:
+                        values[key] = ""
+                        continue
+                    lexical = Path(text)
+                    if lexical.is_absolute() and lexical == default:
+                        values[key] = ""
+                        continue
+                    selected = self._external_dir(text, forbid_assets=True)
+                    values[key] = str(selected)
+            except (ValueError, OSError) as exc:
+                raise HTTPException(400, str(exc)) from exc
+            _atomic_write(self.settings_file, values)
+            self.storage_settings = values
+            return self.storage_view()
+
+    @staticmethod
+    def _valid_template_id(tid: str) -> bool:
+        return re.fullmatch(r"t_[0-9a-f]{8}", str(tid)) is not None
+
+    @staticmethod
+    def _write_asset_marker(path: Path, tid: str) -> None:
+        with (path / ".pianforge-template").open("x", encoding="ascii") as f:
+            f.write(tid)
+
+    def _template_asset_dir(self, t: dict, *, create: bool = False) -> Path:
+        """Resolve the template's original asset location, never current preference."""
+        tid = str(t.get("id") or "")
+        if not self._valid_template_id(tid):
+            raise ValueError("模板标识无效")
+        default = self.templates_dir / tid
+        path = Path(t["asset_dir"]) if t.get("asset_dir") else default
+        if not path.is_absolute() or path.name != tid:
+            raise ValueError("模板素材路径无效，请检查原目录")
+        external = path != default
+        if external and create:
+            self._external_dir(path.parent, writable=False)
+        path = check_path_components(path, allow_missing=create)
+        if not path.exists() and create:
+            path.mkdir(exist_ok=False)
+            if external:
+                self._write_asset_marker(path, tid)
+        if not path.is_dir():
+            raise ValueError(f"模板素材目录不存在：{path}")
+        if external:
+            marker = check_path_components(path / ".pianforge-template")
+            if not marker.is_file() or marker.read_text(encoding="ascii") != tid:
+                raise ValueError(f"外置模板目录不属于此模板，请勿覆盖：{path}")
+        return path
+
+    def _guard_template(self, t: dict, guards: ExitStack, *, create: bool = False) -> Path:
+        """Hold ordinary custom-directory identities until the owning worker exits."""
+        tid = str(t.get("id") or "")
+        if not self._valid_template_id(tid):
+            raise ValueError("模板标识无效")
+        default = self.templates_dir / tid
+        raw = Path(t["asset_dir"]) if t.get("asset_dir") else default
+        external = raw != default
+        if external:
+            if not raw.is_absolute() or raw.name != tid:
+                raise ValueError("外置素材路径无效")
+            parent = self._external_dir(raw.parent, writable=False)
+            guards.enter_context(_guard_directories(parent))
+        folder = self._template_asset_dir(t, create=create)
+        if external:
+            guards.enter_context(_guard_directories(folder))
+            # Marker and directory attributes checked again after acquiring
+            # the non-delete-sharing handles, not merely before locking.
+            if self._template_asset_dir(t) != folder:
+                raise ValueError("外置模板目录已变化")
+            self._check_template_writes(folder)
+            pack = folder / "pack"
+            if create:
+                pack.mkdir(exist_ok=True)
+            if pack.exists():
+                guards.enter_context(_guard_directories(pack))
+        self._check_template_writes(folder)
+        return folder
+
+    def template_asset_file(self, tid: str, filename: str) -> Path:
+        if not self._valid_template_id(tid) or filename not in {"thumb.jpg", "clean.jpg", "matte.png"}:
+            raise HTTPException(404, "模板图片不存在")
+        with self.lock:
+            t = self._find_template(tid)
+            if not t:
+                raise HTTPException(404, "模板不存在")
+            if t.get("asset_custom") and os.environ.get("PIANFORGE_DESKTOP") != "1":
+                raise HTTPException(403, "外置素材仅在桌面应用中读取")
+            try:
+                folder = self._template_asset_dir(t)
+                if folder != self.templates_dir / tid and os.environ.get("PIANFORGE_DESKTOP") != "1":
+                    raise HTTPException(403, "外置素材仅在桌面应用中读取")
+                path = check_path_components(folder / filename)
+                if not path.is_file() or path.parent != folder:
+                    raise ValueError("不是模板素材文件")
+                return path
+            except (ValueError, OSError) as exc:
+                raise HTTPException(404, "模板图片不存在或外置目录已断开") from exc
+
+    def _check_template_writes(self, tdir: Path) -> None:
+        external = tdir.parent != self.templates_dir.resolve()
+        def check(path: Path):
+            checked = check_path_components(path, allow_missing=True)
+            # Existing custom assets must not be NTFS hard links to unrelated
+            # documents that an extraction worker might overwrite.
+            if external and checked.is_file() and checked.stat().st_nlink > 1:
+                raise ValueError(f"外置模板文件是硬链接，拒绝覆盖：{checked.name}")
+        for name in ("clean.jpg", "thumb.jpg", "matte.png", "matte_meta.json",
+                     "_progress.json", "_result.json", "_worker.log", "pack"):
+            check(tdir / name)
+        pack = tdir / "pack"
+        for name in ("foreground.mkv", "foreground.webm", "audio.mp3", "audio.m4a",
+                     "pack.json", "audio.mp3.tmp.mp3", "audio.m4a.tmp.m4a"):
+            check(pack / name)
+        if external and pack.is_dir():
+            for temporary in pack.glob("foreground.tmp.*"):
+                check(temporary)
+
     def _load(self):
         self.templates = _read_json(self.root / "templates.json", [])
         self.backgrounds = _read_json(self.root / "backgrounds.json", [])
@@ -204,7 +434,11 @@ class WorkshopService:
             dirty = False
             for it in j.get("items", []):
                 if it.get("status") in ("running", "pending"):
-                    it.update(status="failed", error="服务重启导致任务中断，请重新生成", stage="已中断")
+                    it.update(status="failed", error="服务重启导致任务中断，请重新生成", stage="已中断",
+                              export_status="not_requested")
+                    dirty = True
+                elif it.get("status") == "done" and it.get("export_status") in ("queued", "running"):
+                    it.update(export_status="failed", export_path="", export_error="服务重启导致导出中断，可从成片列表重新导出")
                     dirty = True
             if dirty:
                 self._refresh_job(j, save=False)
@@ -263,9 +497,21 @@ class WorkshopService:
     def _register_template_path(self, src: Path, *, name: str | None = None, demo: bool = False,
                                 prepare_now: bool = False) -> dict:
         tid = "t_" + uuid.uuid4().hex[:8]
-        tdir = self.templates_dir / tid
-        tdir.mkdir(parents=True, exist_ok=True)
+        custom = self.storage_settings["template_dir"]
+        try:
+            with ExitStack() as guards:
+                base = self._external_dir(custom, writable=False) if custom else self.templates_dir
+                if custom:
+                    guards.enter_context(_guard_directories(base))
+                tdir = check_path_components(base / tid, allow_missing=True)
+                tdir.mkdir(exist_ok=False)
+                if custom:
+                    guards.enter_context(_guard_directories(tdir))
+                    self._write_asset_marker(tdir, tid)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, f"无法建立模板素材目录：{exc}") from exc
         rec = {
+            "asset_dir": str(tdir), "asset_custom": bool(custom),
             "id": tid, "name": name or src.stem, "source_path": str(src.resolve()), "filename": src.name,
             "status": "pending", "progress": 0.0, "stage": "等待准备", "error": None,
             "width": None, "height": None, "fps": None, "duration": None, "size": src.stat().st_size if src.exists() else 0,
@@ -279,7 +525,6 @@ class WorkshopService:
         return rec
 
     def _apply_template_meta(self, t: dict, meta: dict):
-        tdir = self.templates_dir / t["id"]
         t.update({
             "width": meta.get("width"), "height": meta.get("height"), "fps": meta.get("fps"),
             "duration": meta.get("duration"), "frames": meta.get("frames"),
@@ -415,22 +660,22 @@ class WorkshopService:
             self._save_templates()
 
     def _prep_one(self, tid: str):
-        tdir = self.templates_dir / tid
-        tdir.mkdir(parents=True, exist_ok=True)
-        progress_path = tdir / "_progress.json"
-        result_path = tdir / "_result.json"
-        log_path = tdir / "_worker.log"
+        guards = ExitStack()
         try:
-            for f in (progress_path, result_path):
-                try: f.unlink(missing_ok=True)
-                except Exception: pass
             with self.lock:
                 t = self._find_template(tid)
                 if not t:
                     return
+                tdir = self._guard_template(t, guards, create=True)
+                progress_path = tdir / "_progress.json"
+                result_path = tdir / "_result.json"
+                log_path = tdir / "_worker.log"
+                for f in (progress_path, result_path):
+                    try: f.unlink(missing_ok=True)
+                    except Exception: pass
                 video = t["source_path"]
-                if os.environ.get("PIANFORGE_DESKTOP") == "1":
-                    require_space(self.root, estimate_prepare(t.get("size") or 0), "准备模板")
+                if os.environ.get("PIANFORGE_DESKTOP") == "1" or t.get("asset_custom"):
+                    require_space(tdir, estimate_prepare(t.get("size") or 0), "准备模板")
                 t.update(status="extracting", progress=1.0, stage="启动首帧与叠加层分析…", error=None, updated_at=_now())
                 self._save_templates()
             cmd = [sys.executable, "-m", "engine.workshop_worker", "--mode", "extract",
@@ -470,8 +715,11 @@ class WorkshopService:
         except Exception as e:
             self._set_template(tid, status="failed", error=f"{type(e).__name__}: {e}", stage="准备失败")
         finally:
-            with self.lock:
-                self._prep_running.discard(tid)
+            try:
+                guards.close()
+            finally:
+                with self.lock:
+                    self._prep_running.discard(tid)
 
     def delete_template(self, tid: str) -> dict:
         with self.lock:
@@ -486,8 +734,19 @@ class WorkshopService:
                         raise HTTPException(409, "该模板正被生成任务使用，请等待任务完成后再删除")
             self.templates.remove(t)
             self._save_templates()
-        shutil.rmtree(self.templates_dir / tid, ignore_errors=True)
-        return {"deleted": tid}
+        preserve = True
+        try:
+            folder = self._template_asset_dir(t)
+            default = self.templates_dir.resolve() / tid
+            if (not t.get("asset_custom") and folder == default
+                    and folder.parent == self.templates_dir.resolve()):
+                # Only an app-owned default ID directory is eligible for
+                # explicit deletion; external material is NEVER removed.
+                shutil.rmtree(folder)
+                preserve = False
+        except (ValueError, OSError):
+            pass
+        return {"deleted": tid, "external_assets_preserved": preserve}
 
     def templates_view(self, q: str = "", status: str = "", ids: list[str] | None = None) -> list[dict]:
         with self.lock:
@@ -503,7 +762,16 @@ class WorkshopService:
                     continue
                 c = copy.deepcopy(t)
                 c["ready"] = t.get("status") == "ready"
-                pack_ok = c["ready"] and load_pack(self.templates_dir / str(t.get("id"))) is not None
+                try:
+                    tdir = self._template_asset_dir(t)
+                    c["asset_exists"] = True
+                    c["asset_dir"] = str(tdir)
+                    if c["ready"]:
+                        check_path_components(tdir / "pack" / "pack.json", allow_missing=True)
+                    pack_ok = c["ready"] and load_pack(tdir) is not None
+                except (ValueError, OSError):
+                    c["asset_exists"] = False
+                    pack_ok = False
                 c["pack_ready"] = bool(pack_ok)
                 c["render_mode"] = "pack" if pack_ok else "live"
                 c["source_exists"] = Path(t.get("source_path", "")).exists()
@@ -662,6 +930,10 @@ class WorkshopService:
                     raise HTTPException(409, f"模板《{t.get('name')}》尚未准备完成（当前：{t.get('status')}），请先准备模板")
                 if not Path(t.get("source_path", "")).exists():
                     raise HTTPException(409, f"模板《{t.get('name')}》的源视频已不在原路径：{t.get('source_path')}")
+                try:
+                    self._check_template_writes(self._template_asset_dir(t))
+                except (ValueError, OSError) as exc:
+                    raise HTTPException(409, f"模板《{t.get('name')}》素材目录不可用：{exc}") from exc
                 templates.append(t)
             bgs = []
             for bid in bids:
@@ -688,6 +960,7 @@ class WorkshopService:
             jdir = self.jobs_dir / jid
             jdir.mkdir(parents=True, exist_ok=True)
             items = []
+            export_dir = self.storage_settings["output_dir"]
             idx = 0
             for t in templates:
                 for b in bgs:
@@ -699,6 +972,8 @@ class WorkshopService:
                         "elapsed": None, "audio_ok": None, "audio_md5_src": "", "audio_md5_out": "",
                         "output_size": None, "duration": None, "width": None, "height": None,
                         "output_url": "", "poster_url": "", "download_name": "",
+                        "export_status": "queued" if export_dir else "not_requested",
+                        "export_path": "", "export_error": "",
                     })
             if not title:
                 if len(templates) == 1 and len(bgs) == 1:
@@ -709,6 +984,7 @@ class WorkshopService:
                 "id": jid, "title": title, "created_at": _now(), "updated_at": _now(), "finished_at": None,
                 "status": "queued", "total": total, "done": 0, "failed": 0, "running": 0, "pending": total,
                 "progress": 0.0, "motion": mv, "concurrency": GEN_CONCURRENCY, "items": items,
+                "export_directory": export_dir,
                 "eta_seconds": None, "stage_text": "排队中",
             }
             self.jobs.insert(0, job)
@@ -742,7 +1018,8 @@ class WorkshopService:
     def _fail_item(self, jid: str, idx: int, err: str):
         with self.lock:
             self._gen_running.discard((jid, idx))
-            self._set_item(jid, idx, status="failed", error=err, stage="渲染失败", progress=100.0)
+            self._set_item(jid, idx, status="failed", error=err, stage="渲染失败", progress=100.0,
+                           export_status="not_requested")
 
     def _gen_one(self, jid: str, idx: int):
         with self.lock:
@@ -755,10 +1032,17 @@ class WorkshopService:
             b = self._find_bg(it["background_id"]) if it else None
             if not it or not t or not b:
                 self._gen_running.discard((jid, idx))
-                self._set_item(jid, idx, status="failed", error="模板或背景已被删除", stage="渲染失败", progress=100.0)
+                self._set_item(jid, idx, status="failed", error="模板或背景已被删除", stage="渲染失败", progress=100.0,
+                               export_status="not_requested")
                 return
             motion = float(j.get("motion", DEFAULT_MOTION))
-            tdir = self.templates_dir / t["id"]
+            try:
+                tdir = self._template_asset_dir(t)
+                self._check_template_writes(tdir)
+            except (ValueError, OSError) as exc:
+                self._fail_item(jid, idx, f"模板素材目录不可用：{exc}")
+                return
+            export_dir = str(j.get("export_directory") or "")
             item_dir = self.jobs_dir / jid / f"item_{idx:03}"
             item_dir.mkdir(parents=True, exist_ok=True)
             output_path = item_dir / "output.mp4"
@@ -779,7 +1063,11 @@ class WorkshopService:
             it.update(status="running", progress=1.0, stage="启动渲染…", error=None)
             self._refresh_job(j, save=True)
 
+        guards = ExitStack()
         try:
+            if tdir.parent != self.templates_dir.resolve():
+                if self._guard_template(t, guards) != tdir:
+                    raise ValueError("外置模板素材目录已变化")
             if os.environ.get("PIANFORGE_DESKTOP") == "1":
                 require_space(self.root, estimate_render(t.get("duration")), "生成成片")
             cmd = [sys.executable, "-m", "engine.workshop_worker", "--mode", "render",
@@ -829,6 +1117,10 @@ class WorkshopService:
                                 "poster_url": f"/workshop_media/{post_rel}",
                                 "download_name": f"{ii['template_name']}__{ii['background_name']}.mp4",
                             })
+                # Export is a separate post-render copy. Rendering success is
+                # retained even if the selected disk becomes unavailable.
+                if export_dir:
+                    self._auto_export(jid, idx, export_dir)
             else:
                 err = (res or {}).get("error") if isinstance(res, dict) else None
                 if not err:
@@ -843,15 +1135,23 @@ class WorkshopService:
                     if jj:
                         ii = next((x for x in jj["items"] if x["idx"] == idx), None)
                         if ii:
-                            ii.update(status="failed", progress=100.0, stage="渲染失败", error=err)
+                            ii.update(status="failed", progress=100.0, stage="渲染失败", error=err,
+                                      export_status="not_requested")
         except Exception as e:
             with self.lock:
                 jj = self._find_job(jid)
                 if jj:
                     ii = next((x for x in jj["items"] if x["idx"] == idx), None)
                     if ii:
-                        ii.update(status="failed", progress=100.0, stage="渲染失败", error=f"{type(e).__name__}: {e}")
+                        if ii.get("status") == "done":
+                            # Even persistence/copy failures after a completed
+                            # render must not invalidate the internal video.
+                            ii.update(export_status="failed", export_error=str(e), export_path="")
+                        else:
+                            ii.update(status="failed", progress=100.0, stage="渲染失败", error=f"{type(e).__name__}: {e}",
+                                      export_status="not_requested")
         finally:
+            guards.close()
             with self.lock:
                 self._gen_running.discard((jid, idx))
                 jj = self._find_job(jid)
@@ -861,6 +1161,79 @@ class WorkshopService:
                         _atomic_write(self.jobs_dir / jid / "job.json", jj)
                     except Exception:
                         pass
+
+    def _resolve_done_output(self, jid: str, idx: int, *, allow_missing: bool = False) -> dict:
+        """Only a recorded, completed internal MP4, not a submitted raw path."""
+        if not re.fullmatch(r"j_[0-9a-f]{8}", str(jid)) or not isinstance(idx, int) or idx < 1:
+            raise HTTPException(400, "成片任务标识无效")
+        j = self._find_job(jid)
+        item = next((it for it in j.get("items", []) if it.get("idx") == idx), None) if j else None
+        if not item or item.get("status") != "done":
+            raise HTTPException(404, "只能导出已完成的成片")
+        try:
+            source = check_path_components(self.jobs_dir / jid / f"item_{idx:03}" / "output.mp4",
+                                           allow_missing=allow_missing)
+            if ((source.exists() and not source.is_file()) or (not allow_missing and not source.is_file())
+                    or not source.is_relative_to(self.jobs_dir.resolve())):
+                raise ValueError("成片路径不在工坊内")
+        except (ValueError, OSError) as exc:
+            raise HTTPException(404, "内部成片文件缺失或无法访问") from exc
+        caption = item.get("download_name") or f"{item.get('template_name','模板')}__{item.get('background_name','背景')}.mp4"
+        name = _safe_stem(str(caption).removesuffix(".mp4"), "成片") + ".mp4"
+        return {"job_id": jid, "idx": idx, "source": source, "name": name}
+
+    def _auto_export(self, jid: str, idx: int, directory: str) -> None:
+        try:
+            with self.lock:
+                item = self._resolve_done_output(jid, idx)
+                destination = self._external_dir(directory, forbid_assets=True)
+                self._set_item(jid, idx, export_status="running", export_error="")
+            target = copy_output(item["source"], destination, item["name"])
+            self._set_item(jid, idx, export_status="completed", export_path=str(target), export_error="")
+        except Exception as exc:
+            detail = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            self._set_item(jid, idx, export_status="failed", export_path="", export_error=str(detail))
+
+    def start_export(self, items: list[dict], directory: str) -> dict:
+        with self.lock:
+            if not items or len(items) > 600:
+                raise HTTPException(400, "请选择1至600条已完成的成片")
+            try:
+                dest = self._external_dir(directory, forbid_assets=True)
+                refs = list(dict.fromkeys((x["job_id"], x["idx"]) for x in items))
+                # Unknown/uncompleted references reject the whole request.
+                # A known completed record with a missing file is a per-item
+                # copy failure, so the other selected outputs still export.
+                resolved = [self._resolve_done_output(jid, idx, allow_missing=True) for jid, idx in refs]
+                rec = self.export_manager.start(resolved, dest)
+            except (ValueError, OSError) as exc:
+                raise HTTPException(400, str(exc)) from exc
+            self._export_jobs[rec["id"]] = {j for j, _ in refs}
+            return rec
+
+    def export_get(self, eid: str) -> dict:
+        try:
+            return self.export_manager.get(eid)
+        except KeyError as exc:
+            raise HTTPException(404, "批量导出任务不存在") from exc
+
+    def export_cancel(self, eid: str) -> dict:
+        try:
+            return self.export_manager.cancel(eid)
+        except KeyError as exc:
+            raise HTTPException(404, "批量导出任务不存在") from exc
+
+    def export_retry(self, eid: str) -> dict:
+        try:
+            rec = self.export_get(eid)
+            self._external_dir(rec["directory"], forbid_assets=True)
+            return self.export_manager.retry(eid)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(404, "批量导出任务不存在") from exc
 
     def jobs_view(self, limit: int = 30) -> list[dict]:
         with self.lock:
@@ -878,8 +1251,13 @@ class WorkshopService:
             j = self._find_job(jid)
             if not j:
                 raise HTTPException(404, "任务不存在")
-            if j.get("status") in ("queued", "running"):
-                raise HTTPException(409, "任务仍在生成中，暂不能删除")
+            saving = any(it.get("status") == "done" and it.get("export_status") in ("queued", "running")
+                         and (jid, it.get("idx")) in self._gen_running for it in j.get("items", []))
+            if j.get("status") in ("queued", "running") or saving:
+                raise HTTPException(409, "任务仍在生成或保存中，暂不能删除")
+            for eid, refs in self._export_jobs.items():
+                if jid in refs and self.export_get(eid).get("status") in ("queued", "running"):
+                    raise HTTPException(409, "成片仍在导出中，暂不能删除")
             self.jobs.remove(j)
             self._save_jobs()
         shutil.rmtree(self.jobs_dir / jid, ignore_errors=True)
@@ -934,6 +1312,7 @@ def reset_service_for_tests(root: Path | None = None, seed: bool | None = None) 
     try:
         service.gen_pool.shutdown(wait=False, cancel_futures=True)
         service.prep_pool.shutdown(wait=False, cancel_futures=True)
+        service.export_manager.shutdown(wait=True)
     except Exception:
         pass
     service = WorkshopService(root, seed=seed)
@@ -941,6 +1320,36 @@ def reset_service_for_tests(root: Path | None = None, seed: bool | None = None) 
 
 
 # ---------------------------------------------------------------------- routes
+@router.get("/storage", dependencies=[Depends(_desktop_only)])
+def workshop_storage():
+    return service.storage_view()
+
+
+@router.put("/storage", dependencies=[Depends(_desktop_only)])
+def workshop_update_storage(req: StorageReq):
+    return service.update_storage(req.model_dump(exclude_unset=True))
+
+
+@router.post("/exports", dependencies=[Depends(_desktop_only)])
+def workshop_start_export(req: ExportReq):
+    return service.start_export([item.model_dump() for item in req.items], req.directory)
+
+
+@router.get("/exports/{eid}", dependencies=[Depends(_desktop_only)])
+def workshop_get_export(eid: str):
+    return service.export_get(eid)
+
+
+@router.post("/exports/{eid}/cancel", dependencies=[Depends(_desktop_only)])
+def workshop_cancel_export(eid: str):
+    return service.export_cancel(eid)
+
+
+@router.post("/exports/{eid}/retry", dependencies=[Depends(_desktop_only)])
+def workshop_retry_export(eid: str):
+    return service.export_retry(eid)
+
+
 @router.get("/overview")
 def workshop_overview():
     return service.overview()

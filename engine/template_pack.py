@@ -50,16 +50,45 @@ def pack_dir_for(template_dir: str | Path) -> Path:
 
 
 def load_pack(template_dir: str | Path) -> dict | None:
-    """返回 pack 元数据（并校验前景文件存在）；无有效 pack 返回 None。"""
-    pdir = pack_dir_for(template_dir)
-    meta_path = pdir / "pack.json"
-    if not meta_path.exists():
-        return None
+    """Read only canonical, regular pack files; invalid external packs fall
+    back to live rendering rather than handing metadata paths to FFmpeg."""
+    from .workshop_paths import check_path_components
+
+    def safe_media(folder: Path, filename: str) -> Path:
+        path = check_path_components(folder / filename)
+        info = path.lstat()
+        if path.parent != folder or not path.is_file() or info.st_nlink > 1:
+            raise ValueError("pack file must be a regular, unlinked child")
+        return path
+
     try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        fg = pdir / str(meta.get("foreground") or "foreground.mkv")
-        if not fg.exists() or fg.stat().st_size < 1024:
+        # Preserve prior relative CLI/template paths while refusing reparse
+        # points and non-local physical path escapes before reading metadata.
+        pdir = check_path_components(pack_dir_for(template_dir).absolute())
+        if not pdir.is_dir():
             return None
+        meta_path = safe_media(pdir, "pack.json")
+        if meta_path.stat().st_size > 64 * 1024:
+            return None
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            return None
+        fg_name = meta.get("foreground") or "foreground.mkv"
+        # Historical FFV1/mkv and VP9-alpha/webm names are the only files
+        # bake_pack ever publishes; reject absolute paths and ../ in metadata.
+        if fg_name not in {"foreground.mkv", "foreground.webm"}:
+            return None
+        fg = safe_media(pdir, fg_name)
+        if fg.stat().st_size < 1024:
+            return None
+        audio_name = meta.get("audio_file")
+        if audio_name not in (None, "", "audio.m4a", "audio.mp3"):
+            return None
+        if meta.get("has_audio"):
+            if not audio_name or safe_media(pdir, audio_name).stat().st_size <= 0:
+                return None
+        # Normalize older pack JSONs omitting the original default filename.
+        meta["foreground"] = fg_name
         if int(meta.get("frames") or 0) <= 0:
             return None
         meta["_dir"] = str(pdir)

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Text;
 using System.Linq;
@@ -259,7 +259,7 @@ internal sealed class MainWindow : Form
             object x;var payload=m.TryGetValue("payload",out x)?x as Dictionary<string,object>:null;
             object result; string kind=Field(payload,"kind");
             switch(action){
-                case "ping": result=new{desktop=true};break;
+                case "ping": result=new{desktop=true,storagePicker=true};break;
                 case "pickFiles":
                     using(var d=new OpenFileDialog{Multiselect=true,CheckFileExists=true,Title="选择本机素材",Filter=FilterFor(kind)}){
                         result=new{paths=d.ShowDialog(this)==DialogResult.OK?d.FileNames:new string[0]};
@@ -268,6 +268,8 @@ internal sealed class MainWindow : Form
                     using(var d=new FolderBrowserDialog{Description="选择包含参考视频或背景的文件夹",ShowNewFolderButton=false}){
                         result=new{path=d.ShowDialog(this)==DialogResult.OK?d.SelectedPath:""};
                     }break;
+                case "pickStorageFolder":
+                    result=PickStorageFolder(kind,Field(payload,"current"));break;
                 case "saveOutput":
                     result=await SaveOutput(Field(payload,"url"),Field(payload,"name"));break;
                 case "revealOutput":
@@ -285,6 +287,25 @@ internal sealed class MainWindow : Form
     {
         if(!closing)try{web.CoreWebView2.PostWebMessageAsJson(json.Serialize(new{id,ok,result,error}));}catch{}
     }
+    object PickStorageFolder(string kind,string current)
+    {
+        if(!DesktopContract.IsStoragePickerKind(kind))
+            throw new InvalidOperationException("不支持的保存位置类别。");
+        string description=kind=="template"?"选择新模板抠像素材保存位置":"选择成片保存文件夹";
+        string initial;
+        using(var dialog=new FolderBrowserDialog{
+            Description=description,ShowNewFolderButton=true,RootFolder=Environment.SpecialFolder.MyComputer
+        }){
+            if(DesktopContract.TryStorageDirectory(current,out initial))dialog.SelectedPath=initial;
+            else if(DesktopContract.TryStorageDirectory(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),out initial))dialog.SelectedPath=initial;
+            if(dialog.ShowDialog(this)!=DialogResult.OK)return new{path=""};
+            string selected;
+            if(!DesktopContract.TryStorageDirectory(dialog.SelectedPath,out selected))
+                throw new IOException("请选择本机普通文件夹（不可使用网络路径或链接目录）。");
+            return new{path=selected};
+        }
+    }
+
     static string FilterFor(string kind)
     {
         if(kind=="video") return "视频文件|*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.flv";
@@ -328,7 +349,16 @@ internal sealed class MainWindow : Form
  const bridge=await window.pianforgeDesktop.request('ping',{});
  const response=await fetch('/api/health');
  const data=await response.json();
- window.__pianforgeSmoke={title:document.title,ready:!!document.getElementById('btnWorkshop'),bridge:bridge.desktop,health:response.ok&&data.ok};
+ const storageResp=await fetch('/api/workshop/storage');
+ const storage=await storageResp.json();
+ if(!document.getElementById('wsChooseTemplateDir'))document.getElementById('btnWorkshop')?.click();
+ for(let i=0;i<40&&!document.getElementById('wsChooseTemplateDir');i++)await new Promise(r=>setTimeout(r,100));
+ const template=!!document.getElementById('wsChooseTemplateDir')&&!!document.getElementById('wsResetTemplateDir');
+ document.querySelector('[data-ws-tab=generate]')?.click();
+ const output=!!document.getElementById('wsChooseOutputDirGenerate')&&!!document.getElementById('wsResetOutputDirGenerate');
+ document.querySelector('[data-ws-tab=outputs]')?.click();
+ const batch=!!document.getElementById('wsExportSelectAll')&&!!document.getElementById('wsBatchExportBtn')&&!!document.getElementById('wsExportCancelBtn')&&!!document.getElementById('wsExportRetryBtn');
+ window.__pianforgeSmoke={title:document.title,ready:!!document.getElementById('btnWorkshop'),bridge:bridge.desktop,storagePicker:bridge.storagePicker,health:response.ok&&data.ok,version:data.version,storage:storageResp.ok&&typeof storage.template_dir==='string',template,output,batch,desktopMode:document.documentElement.classList.contains('desktop-mode')};
 })().catch(e=>window.__pianforgeSmoke={error:String(e)});");
             string proof="null";
             for(int i=0;i<80;i++){
@@ -336,7 +366,8 @@ internal sealed class MainWindow : Form
                 if(proof!="null" && proof!="undefined")break;await Task.Delay(250);
             }
             var parsed=json.DeserializeObject(proof) as Dictionary<string,object>;
-            bool ok=parsed!=null && Field(parsed,"ready")=="True" && Field(parsed,"bridge")=="True" && Field(parsed,"health")=="True";
+            bool ok=parsed!=null && Field(parsed,"version")=="0.3.2" &&
+                new[]{"ready","bridge","health","storagePicker","storage","template","output","batch","desktopMode"}.All(key=>Field(parsed,key)=="True");
             using(var untrusted=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false})){
                 using(var noAuth=await untrusted.GetAsync(new Uri(origin,"/api/health"))) {
                     if(noAuth.IsSuccessStatusCode)ok=false;

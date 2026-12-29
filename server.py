@@ -39,7 +39,7 @@ JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 ANALYZE_LOCK = threading.Lock()  # OCR / ASR / 分割模型是进程级缓存，拆解任务串行执行更稳
 
-app = FastAPI(title="片炉 PianForge", version="0.3.1")
+app = FastAPI(title="片炉 PianForge", version="0.3.2")
 if os.environ.get("PIANFORGE_DESKTOP") != "1":
     # Legacy source/browser mode is unchanged. Installed desktop is private
     # to the owning app's WebView; all resources require the ephemeral token.
@@ -62,6 +62,14 @@ async def desktop_access(request: Request, call_next):
     return await call_next(request)
 app.mount("/media", StaticFiles(directory=str(DATA_DIR)), name="media")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+# Preserve legacy thumbnail URLs while only serving the three known asset
+# filenames from the original per-template directory, including external ones.
+@app.get("/workshop_media/templates/{tid}/{filename}")
+def workshop_template_asset(tid: str, filename: str):
+    path = workshop_api.service.template_asset_file(tid, filename)
+    return FileResponse(str(path))
+
+
 app.mount("/workshop_media", StaticFiles(directory=str(workshop_api.WORKSHOP_DIR)), name="workshop_media")
 app.include_router(workshop_api.router)
 
@@ -235,7 +243,7 @@ def index():
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "name": "片炉 PianForge", "version": "0.3.1", "ffmpeg": FFMPEG, "font": font_path(), "voices": len(VOICES),
+    return {"ok": True, "name": "片炉 PianForge", "version": "0.3.2", "ffmpeg": FFMPEG, "font": font_path(), "voices": len(VOICES),
             "environment_ready": ENV_MANAGER.payload()["ready"]}
 
 

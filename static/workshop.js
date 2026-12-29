@@ -58,6 +58,7 @@
     failed: '失败',
   };
 
+  const OUTPUT_LIST_LIMIT = 600;
   const S = {
     tab: 'templates',
     overview: null,
@@ -67,6 +68,18 @@
     bgs: [],
     jobs: [],
     outputs: [],
+    storage: null,
+    storageError: '',
+    storageBusy: false,
+    storageTask: null,
+    exportSelection: new Set(),
+    exportJob: null,
+    exportBusy: false,
+    exportError: '',
+    exportTimer: null,
+    exportRequesting: false,
+    exportRevision: 0,
+    outputCardSignatures: new Map(),
     selT: new Set(),
     selB: new Set(),
     search: '',
@@ -166,6 +179,21 @@
     return S.tab === tab ? 'true' : 'false';
   }
 
+  function storagePanel(kind, suffix) {
+    const stem = kind === 'template' ? 'TemplateDir' : 'OutputDir' + suffix;
+    const title = kind === 'template' ? '模板与素材存储位置' : '新成片自动保存位置';
+    const hint = kind === 'template'
+      ? '改变位置后只影响此后登记的新模板，已存在模板和原视频不会搬动。'
+      : '生成完成后自动复制成片到此位置；未设置则仅保存在内部成片库，导出失败也保留内部原件。';
+    return '<div class="desktop-only pf-storage-card" data-storage-kind="' + kind + '">' +
+      '<div class="pf-storage-main"><strong>' + title + '</strong>' +
+      '<div id="ws' + stem + '" class="pf-storage-path"><span data-storage-value>正在读取…</span></div>' +
+      '<span class="pf-storage-hint">' + hint + '</span><small data-storage-space></small>' +
+      '<span data-storage-error class="pf-storage-error" role="status"></span></div>' +
+      '<div class="pf-storage-actions"><button class="btn btn-ghost btn-sm" type="button" id="wsChoose' + stem + '" data-action="choose-storage" data-kind="' + kind + '">选择文件夹</button>' +
+      '<button class="btn btn-ghost btn-sm" type="button" id="wsReset' + stem + '" data-action="reset-storage" data-kind="' + kind + '">恢复默认</button>' +
+      '<button class="btn btn-ghost btn-sm" type="button" data-action="reload-storage" data-storage-retry hidden>重试读取</button></div></div>';
+  }
   function buildShell() {
     root.innerHTML = `
 <div id="workshopRoot" class="ws-page">
@@ -205,6 +233,7 @@
   </div>
   <!-- ============ 1. 模板库 ============ -->
   <section class="${panelClass('templates')}" data-panel="templates" role="tabpanel">
+    ${storagePanel('template','')}
     <div class="ws-tools">
       <div class="ws-card ws-import-card">
         <div class="ws-card-head">
@@ -271,6 +300,7 @@
 
   <!-- ============ 2. 换背景生成 ============ -->
   <section class="${panelClass('generate')}" data-panel="generate" role="tabpanel">
+    ${storagePanel('output','Generate')}
     <div class="ws-gen-layout">
       <div class="ws-gen-main">
         <div class="ws-card">
@@ -336,6 +366,28 @@
       <div><span class="ws-kicker">成片库</span><h3>已生成的成片 <small id="wsOutputsCount" class="ws-count"></small></h3></div>
       <span class="ws-hint">点击播放器预览；下载的 MP4 已做原声校验。</span>
     </div>
+    ${storagePanel('output','Outputs')}
+    <div class="desktop-only pf-batch-export" aria-label="批量导出">
+      <div class="pf-export-toolbar">
+        <strong>批量导出成片</strong><span id="wsExportSelected" aria-live="polite">已选 0 条</span>
+        <button class="btn btn-ghost btn-sm" id="wsExportSelectAll" type="button">全选当前列表</button>
+        <button class="btn btn-ghost btn-sm" id="wsExportClear" type="button">清空选择</button>
+        <button class="btn btn-primary btn-sm" id="wsBatchExportBtn" type="button">导出所选成片</button>
+      </div>
+      <p class="pf-storage-hint">勾选下方成片，选择导出文件夹。同名文件会另外命名，不会覆盖已有文件；内部成片不受影响。</p>
+      <div id="wsExportJob" class="pf-export-job" hidden>
+        <div id="wsExportProgressText" role="status" aria-live="polite"><span></span></div>
+        <progress id="wsExportProgress" max="100" value="0" aria-label="批量导出进度"></progress>
+        <div id="wsExportDirectory" class="pf-storage-path"></div>
+        <div id="wsExportFailures" class="pf-export-errors"></div>
+        <div class="pf-export-job-actions">
+          <button id="wsExportCancelBtn" class="btn btn-ghost btn-sm" type="button" hidden>取消未完成导出</button>
+          <button id="wsExportRetryBtn" class="btn btn-ghost btn-sm" type="button" hidden>重试失败／取消项</button>
+          <button id="wsExportPollRetryBtn" class="btn btn-ghost btn-sm" type="button" hidden>重新读取进度</button>
+        </div>
+      </div>
+      <div id="wsExportError" class="pf-storage-error" role="status"></div>
+    </div>
     <div id="wsOutputsEmpty" class="ws-empty hidden"></div>
     <div id="wsOutputsGrid" class="ws-out-grid"></div>
   </section>
@@ -365,6 +417,7 @@
     if (!['templates', 'generate', 'outputs'].includes(tab)) return;
     S.tab = tab;
     syncTabUI();
+    if (desktopReady() && !S.storage) loadStorage();
     const main = document.getElementById('main');
     if (main) main.scrollTop = 0;
     if (tab === 'generate') renderGenerate(true);
@@ -392,7 +445,7 @@
       if (hasSel) parts.push(api('/api/workshop/templates?limit=0&ids=' + encodeURIComponent([...S.selT].join(','))));
       parts.push(api('/api/workshop/backgrounds'));
       parts.push(api('/api/workshop/jobs?limit=30'));
-      parts.push(api('/api/workshop/outputs?limit=100'));
+      parts.push(api('/api/workshop/outputs?limit=' + OUTPUT_LIST_LIMIT));
 
       const res = await Promise.all(parts);
       if (!root || !$('#workshopRoot')) return;
@@ -975,6 +1028,224 @@
     box.innerHTML = S.jobs.map(jobCard).join('');
   }
 
+  // ------------------------------------------------------------ desktop storage / export
+  function desktopReady() { return !!window.PianforgeDesktopUI?.available(); }
+
+  function renderStorage() {
+    if (!root) return;
+    for (const card of $$('[data-storage-kind]', root)) {
+      const kind = card.dataset.storageKind;
+      const current = S.storage?.[kind + '_dir'] || '';
+      const custom = !!S.storage?.[kind + '_custom'];
+      const readable = card.querySelector('[data-storage-value]');
+      readable.textContent = !S.storage
+        ? (S.storageError ? '暂时无法读取' : '正在读取…')
+        : (current || (kind === 'output' ? '仅保存在内部成片库' : '应用默认位置'));
+      readable.title = current;
+      const free = S.storage?.[kind + '_free_bytes'];
+      card.querySelector('[data-storage-space]').textContent = Number.isFinite(free)
+        ? '可用空间：' + fmtBytes(free) : '';
+      card.querySelector('[data-storage-error]').textContent = S.storageError;
+      card.querySelector('[data-storage-retry]').hidden = !S.storageError;
+      card.querySelector('[data-action="choose-storage"]').disabled = S.storageBusy || !S.storage;
+      card.querySelector('[data-action="reset-storage"]').disabled = S.storageBusy || !custom;
+    }
+  }
+
+  async function loadStorage(force = false) {
+    if (!desktopReady() || S.storageBusy || (S.storage && !force)) return S.storage;
+    if (S.storageTask) return S.storageTask;
+    S.storageTask = (async () => {
+      try {
+        S.storage = await api('/api/workshop/storage');
+        S.storageError = '';
+      } catch (err) { S.storageError = '读取存储设置失败：' + (err.message || String(err)); }
+      finally { S.storageTask = null; renderStorage(); }
+      return S.storage;
+    })();
+    return S.storageTask;
+  }
+
+  async function changeStorage(kind, reset = false) {
+    if (!desktopReady() || S.storageBusy || !['template','output'].includes(kind)) return;
+    if (S.storageTask) await S.storageTask;
+    if (!S.storage) await loadStorage(true);
+    if (!S.storage || S.storageBusy) return;
+    S.storageBusy = true;
+    S.storageError = '';
+    renderStorage();
+    try {
+      const key = kind + '_dir';
+      let path = '';
+      if (!reset) {
+        const result = await window.PianforgeDesktopUI.request('pickStorageFolder', {
+          kind, current: S.storage[key] || S.storage['default_' + key] || ''
+        });
+        path = typeof result?.path === 'string' ? result.path : '';
+        if (!path) return;
+      }
+      const result = await api('/api/workshop/storage', {method:'PUT', body:{[key]:path}});
+      S.storage = result;
+      toast(reset ? '已恢复默认存储' : '存储位置已更新', 'ok');
+    } catch (err) {
+      S.storageError = '保存失败：' + (err.message || String(err)) + '。原设置保留，请检查磁盘和权限后重试。';
+    } finally {
+      S.storageBusy = false;
+      renderStorage();
+    }
+  }
+
+  function exportRef(it) {
+    const idx = it.idx;
+    return typeof it.job_id === 'string' && it.job_id && idx !== null && idx !== undefined &&
+      Number.isInteger(Number(idx)) && Number(idx) >= 0 ? {job_id:it.job_id,idx:Number(idx)} : null;
+  }
+  function outputKey(it) {
+    const ref = exportRef(it);
+    return ref ? JSON.stringify([ref.job_id,ref.idx]) : JSON.stringify(['legacy',it.id || it.output_url || it.download_url || '']);
+  }
+  function exportActive(job = S.exportJob) {
+    return job && ['queued','running','cancelling'].includes(job.status);
+  }
+  function exportMarkup(it) {
+    const key = outputKey(it);
+    return '<div class="desktop-only pf-export-select">' +
+      '<label class="ws-check"><input type="checkbox" data-export-key="' + esc(key) + '"' +
+      (exportRef(it) ? '' : ' disabled') + '> 选中导出：' + esc(it.download_name || it.template_name || '成片') + '</label></div>' +
+      '<div class="desktop-only pf-auto-export" data-auto-export="' + esc(key) + '" hidden></div>';
+  }
+
+  function renderExportSelection() {
+    if (!root) return;
+    const current = new Map(S.outputs.map(it => [outputKey(it),it]));
+    for (const key of [...S.exportSelection]) if (!current.has(key)) S.exportSelection.delete(key);
+    for (const box of $$('input[data-export-key]',root)) {
+      box.checked = S.exportSelection.has(box.dataset.exportKey);
+      box.disabled = !exportRef(current.get(box.dataset.exportKey) || {});
+      box.closest('label')?.classList.toggle('selected',box.checked);
+    }
+    for (const box of $$('[data-auto-export]',root)) {
+      const item = current.get(box.dataset.autoExport);
+      const status = item?.export_status;
+      const path = item?.export_path || '';
+      const error = item?.export_error || '';
+      let msg = '';
+      if (status === 'done' || status === 'completed' || status === 'success' || status === 'exported') msg = '自动保存完成：' + path;
+      else if (status === 'failed' || status === 'error') msg = '自动保存失败（内部成片仍在）：' + (error || '可选择后批量重新导出');
+      else if (status === 'queued' || status === 'running' || status === 'pending') msg = '正在自动保存…';
+      else if (path) msg = '自动保存位置：' + path;
+      box.textContent = msg;
+      box.title = msg;
+      box.hidden = !msg;
+      box.classList.toggle('failed',status === 'failed' || status === 'error');
+    }
+    const count = S.exportSelection.size;
+    const available = S.outputs.reduce((n,it)=>n+(exportRef(it)?1:0),0);
+    if ($('#wsExportSelected')) $('#wsExportSelected').textContent = '已选 ' + count + ' 条 / 当前列表 ' + available + ' 条';
+    if ($('#wsExportSelectAll')) $('#wsExportSelectAll').disabled = !available;
+    if ($('#wsExportClear')) $('#wsExportClear').disabled = !count;
+    if ($('#wsBatchExportBtn')) $('#wsBatchExportBtn').disabled = !count || S.exportBusy || !!exportActive();
+  }
+
+  function renderExportJob() {
+    if (!root) return;
+    const box = $('#wsExportJob'), errorBox = $('#wsExportError'), job = S.exportJob;
+    if (!box || !errorBox) return;
+    errorBox.textContent = S.exportError;
+    box.hidden = !job;
+    if (!job) { renderExportSelection(); return; }
+    const done = Number(job.done) || 0;
+    const total = Number(job.total) || 0;
+    const failed = Number(job.failed) || 0;
+    const cancelled = Number(job.cancelled) || 0;
+    const labels = {queued:'排队中',running:'正在导出',cancelling:'正在取消',completed:'导出结束',failed:'导出结束',cancelled:'已停止剩余导出'};
+    const summary = (labels[job.status] || '正在读取') + ' · 成功 ' + done + ' / ' + total + ' 条' +
+      (failed ? ' · 失败 ' + failed + ' 条' : '') + (cancelled ? ' · 取消 ' + cancelled + ' 条' : '');
+    const text = $('#wsExportProgressText span');
+    if (text.textContent !== summary) text.textContent = summary;
+    // Percent complete may mean processed, not all copied; the success count above stays explicit.
+    $('#wsExportProgress').value = Math.max(0,Math.min(100,Number(job.progress)||0));
+    $('#wsExportDirectory').textContent = '目标：' + (job.directory || '');
+    const rows = (job.items || []).filter(it => ['failed','cancelled','done'].includes(it.status)).map(it => {
+      const success = it.status === 'done';
+      return '<li class="' + (success ? 'pf-export-success' : 'pf-export-failure') + '">' +
+        esc(it.name || '成片') + '：' + esc(success ? '已保存 ' + (it.output_name || '') :
+        (it.status === 'cancelled' ? '已取消' : (it.error || '失败'))) + '</li>';
+    });
+    const details = $('#wsExportFailures');
+    const detailsHtml = rows.length ? '<ul>' + rows.join('') + '</ul>' : '';
+    if (details.innerHTML !== detailsHtml) details.innerHTML = detailsHtml;
+    const cancel = $('#wsExportCancelBtn'), retry = $('#wsExportRetryBtn'), refresh = $('#wsExportPollRetryBtn');
+    cancel.hidden = !exportActive(job); cancel.disabled = S.exportBusy;
+    retry.hidden = !!exportActive(job) || !(failed || cancelled); retry.disabled = S.exportBusy;
+    refresh.hidden = !S.exportError; refresh.disabled = S.exportBusy || S.exportRequesting;
+    renderExportSelection();
+  }
+  function restoreExportId() {
+    try { return sessionStorage.getItem('pianforge-last-export') || ''; } catch (_) { return ''; }
+  }
+  function rememberExport(job) {
+    if (!job?.id) throw new Error('导出服务未返回有效任务编号');
+    S.exportJob = job;
+    try { sessionStorage.setItem('pianforge-last-export', job.id); } catch (_) {}
+    S.exportError = '';
+    renderExportJob();
+    scheduleExportPoll();
+  }
+  function scheduleExportPoll() {
+    if (S.exportTimer) clearTimeout(S.exportTimer);
+    S.exportTimer = null;
+    if (!S.hidden && exportActive() && desktopReady()) {
+      S.exportTimer = setTimeout(pollExport,1100);
+    }
+  }
+  async function pollExport() {
+    const id = S.exportJob?.id || restoreExportId();
+    if (!desktopReady() || !id || S.exportBusy || S.exportRequesting) return;
+    S.exportRequesting = true;
+    const revision = S.exportRevision;
+    try {
+      const job = await api('/api/workshop/exports/' + encodeURIComponent(id));
+      if (revision === S.exportRevision) rememberExport(job);
+    } catch (err) {
+      if (revision === S.exportRevision) S.exportError = '读取导出进度失败：' + (err.message || String(err)) + '。可以重试读取。';
+    } finally {
+      S.exportRequesting = false;
+      renderExportJob();
+      scheduleExportPoll();
+    }
+  }
+
+  async function startBatchExport() {
+    if (!desktopReady() || S.exportBusy || exportActive()) return;
+    const refs = S.outputs.filter(it => S.exportSelection.has(outputKey(it))).map(exportRef).filter(Boolean);
+    if (!refs.length) return;
+    ++S.exportRevision;
+    S.exportBusy = true;
+    S.exportError = '';
+    renderExportJob();
+    try {
+      if (!S.storage) { await loadStorage(true); }
+      const result = await window.PianforgeDesktopUI.request('pickStorageFolder', {
+        kind:'output', current:S.storage?.output_dir || S.storage?.default_output_dir || ''
+      });
+      if (!result?.path) return;
+      rememberExport(await api('/api/workshop/exports',{method:'POST',body:{items:refs,directory:result.path}}));
+    } catch (err) { S.exportError = '未能启动批量导出：' + (err.message || String(err)) + '。请检查磁盘后重试。'; }
+    finally { S.exportBusy = false; renderExportJob(); scheduleExportPoll(); }
+  }
+  async function exportCommand(action) {
+    if (!S.exportJob?.id || S.exportBusy || !['cancel','retry'].includes(action)) return;
+    ++S.exportRevision;
+    S.exportBusy = true;
+    S.exportError = '';
+    renderExportJob();
+    try {
+      rememberExport(await api('/api/workshop/exports/' + encodeURIComponent(S.exportJob.id) + '/' + action,{method:'POST'}));
+    } catch (err) { S.exportError = '导出操作失败：' + (err.message || String(err)) + '。可以重试。'; }
+    finally { S.exportBusy = false; renderExportJob(); scheduleExportPoll(); }
+  }
+
   // ------------------------------------------------------------ outputs
   function outputCard(it) {
     const matting = it.matting_mode === 'baked_pack'
@@ -1000,6 +1271,7 @@
         <span class="ws-out-format">MP4 · 竖屏</span>
       </div>
       <div class="ws-out-body">
+        ${exportMarkup(it)}
         <h4>${esc(it.template_name || '模板')} <span class="ws-out-arrow">→</span> ${esc(it.background_name || '背景')}</h4>
         <p class="ws-out-job" title="${esc(it.job_title || '')}">${esc(it.job_title || '未命名任务')}</p>
         <div class="ws-out-meta">${fmtTime(it.finished_at || it.created_at)} · ${fmtDur(it.duration)} · ${fmtBytes(it.output_size)}${it.width ? ` · ${it.width}×${it.height}` : ''}</div>
@@ -1013,24 +1285,52 @@
   }
 
   function renderOutputs(force = false) {
-    const sig = JSON.stringify(S.outputs);
-    if (!force && S.sig.out === sig) return;
-    S.sig.out = sig;
     const grid = $('#wsOutputsGrid');
     const empty = $('#wsOutputsEmpty');
     const count = $('#wsOutputsCount');
-    if (count) count.textContent = S.outputs.length ? `共 ${S.outputs.length} 条` : '';
+    if (count) {
+      const shown = S.outputs.length;
+      const total = Math.max(shown, Number(S.overview?.outputs) || 0);
+      count.textContent = '当前列表 ' + shown + ' 条 / 成片库 ' + total + ' 条（最多显示最近 ' + OUTPUT_LIST_LIMIT + ' 条）';
+    }
     if (!grid) return;
     if (!S.outputs.length) {
-      grid.innerHTML = '';
+      grid.replaceChildren();
+      S.outputCardSignatures.clear();
       if (empty) {
         empty.classList.remove('hidden');
-        empty.innerHTML = `<div class="ws-empty-inner"><span class="ws-empty-ic">${ICON('film', 'ic-lg')}</span><b>成片库还是空的</b><p>先给模板挑一个新背景，生成完成后这里就能直接播放、下载。</p><button class="btn btn-ghost btn-sm" type="button" data-action="goto-generate">${ICON('wand', 'ic-sm')}去换背景</button></div>`;
+        empty.innerHTML = '<div class="ws-empty-inner"><span class="ws-empty-ic">' + ICON('film','ic-lg') +
+          '</span><b>成片库还是空的</b><p>先给模板挑一个新背景，生成完成后这里就能直接播放、下载。</p>' +
+          '<button class="btn btn-ghost btn-sm" type="button" data-action="goto-generate">' + ICON('wand','ic-sm') + '去换背景</button></div>';
       }
+      renderExportSelection();
       return;
     }
     if (empty) empty.classList.add('hidden');
-    grid.innerHTML = S.outputs.map(outputCard).join('');
+    // Keyed reconciliation: export metadata updates and polling do not reset a playing preview.
+    const prior = new Map([...grid.children].map(el=>[el.dataset.outputCardKey,el]));
+    const keys = new Set();
+    for (let i=0; i<S.outputs.length; i++) {
+      const item = S.outputs[i], key = outputKey(item);
+      keys.add(key);
+      const {export_status,export_path,export_error,...visual} = item;
+      const signature = JSON.stringify(visual);
+      let card = prior.get(key);
+      if (!card || S.outputCardSignatures.get(key) !== signature) {
+        const tpl = document.createElement('template'); tpl.innerHTML = outputCard(item);
+        const fresh = tpl.content.firstElementChild;
+        fresh.dataset.outputCardKey = key;
+        if (card) card.replaceWith(fresh);
+        card = fresh;
+        S.outputCardSignatures.set(key,signature);
+      }
+      if (grid.children[i] !== card) grid.insertBefore(card,grid.children[i] || null);
+    }
+    for (const el of [...grid.children]) if (!keys.has(el.dataset.outputCardKey)) {
+      S.outputCardSignatures.delete(el.dataset.outputCardKey);
+      el.remove();
+    }
+    renderExportSelection();
   }
 
   async function reuseOutput(tid, bid) {
@@ -1316,6 +1616,9 @@
       if (action === 'delete-template') { deleteTemplate(actionEl.dataset.tid); return; }
       if (action === 'delete-job') { deleteJob(actionEl.dataset.jid); return; }
       if (action === 'reuse-output') { reuseOutput(actionEl.dataset.tid, actionEl.dataset.bid); return; }
+      if (action === 'choose-storage') { changeStorage(actionEl.dataset.kind); return; }
+      if (action === 'reset-storage') { changeStorage(actionEl.dataset.kind,true); return; }
+      if (action === 'reload-storage') { loadStorage(true); return; }
       if (action === 'goto-templates') { setTab('templates'); return; }
       if (action === 'goto-generate') { setTab('generate'); return; }
       if (action === 'clear-template-filter') { clearTemplateFilter(); return; }
@@ -1331,7 +1634,16 @@
       return;
     }
 
-    if (el.closest('#wsRefreshBtn')) { refreshNow(); return; }
+    if (el.closest('#wsExportSelectAll')) {
+      for (const it of S.outputs) if (exportRef(it)) S.exportSelection.add(outputKey(it));
+      renderExportSelection(); return;
+    }
+    if (el.closest('#wsExportClear')) { S.exportSelection.clear(); renderExportSelection(); return; }
+    if (el.closest('#wsBatchExportBtn')) { startBatchExport(); return; }
+    if (el.closest('#wsExportCancelBtn')) { exportCommand('cancel'); return; }
+    if (el.closest('#wsExportRetryBtn')) { exportCommand('retry'); return; }
+    if (el.closest('#wsExportPollRetryBtn')) { pollExport(); return; }
+    if (el.closest('#wsRefreshBtn')) { refreshNow(); loadStorage(true); pollExport(); return; }
     if (el.closest('#wsPickTemplateFiles')) { pickWorkshop('video', false); return; }
     if (el.closest('#wsPickTemplateFolder')) { pickWorkshop('video', true); return; }
     if (el.closest('#wsPickBgFiles')) { pickWorkshop('background', false); return; }
@@ -1377,6 +1689,11 @@
   function onChange(e) {
     const el = e.target instanceof Element ? e.target : null;
     if (!el) return;
+    if (el.matches('input[data-export-key]')) {
+      const key = el.dataset.exportKey;
+      if (el.checked) S.exportSelection.add(key); else S.exportSelection.delete(key);
+      renderExportSelection(); return;
+    }
     if (el.matches('input[data-action="select"]')) {
       toggleTemplate(el.dataset.tid, el.checked);
       return;
@@ -1428,6 +1745,13 @@
     root.addEventListener('keydown', onKeydown);
     if (!bindEvents._docBound) {
       bindEvents._docBound = true;
+      window.addEventListener('pianforge-desktop-ready', () => {
+        if (!S.hidden && root && $('#workshopRoot')) {
+          loadStorage(true);
+          renderExportJob();
+          if (S.exportJob || restoreExportId()) pollExport();
+        }
+      });
       document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && S.detail && $('#workshopRoot')) closeDetail();
       });
@@ -1448,12 +1772,19 @@
     }
     S.hidden = false;
     loadAll();
+    if (desktopReady()) {
+      loadStorage(true);
+      renderStorage();
+      renderExportJob();
+      if (S.exportJob || restoreExportId()) pollExport();
+    }
   }
 
   function onShow() {
     S.hidden = false;
     if (root && $('#workshopRoot')) {
       schedulePoll();
+      if (desktopReady()) { loadStorage(true); if (S.exportJob || restoreExportId()) pollExport(); }
     }
   }
 
@@ -1461,6 +1792,7 @@
     S.hidden = true;
     if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
     if (S.searchTimer) { clearTimeout(S.searchTimer); S.searchTimer = null; }
+    if (S.exportTimer) { clearTimeout(S.exportTimer); S.exportTimer = null; }
     closeDetail();
   }
 

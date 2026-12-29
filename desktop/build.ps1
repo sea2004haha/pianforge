@@ -1,5 +1,5 @@
 param(
-    [string]$OutputPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\PianForge-Setup-v0.3.1-final.exe'),
+    [string]$OutputPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\PianForge-Setup-v0.3.2-final.exe'),
     [string]$WebView2Package = (Join-Path $env:USERPROFILE '.nuget\packages\microsoft.web.webview2\1.0.4314.35'),
     [string]$TestedShellPath, [string]$TestedShellSha256,
     [string]$OCRBundlePath = (Join-Path $PSScriptRoot 'obj\ocr-offline-resources')
@@ -74,7 +74,7 @@ foreach($file in $ocrLicenseFiles){Copy-Item -LiteralPath (Join-Path $ocrRoot $f
 foreach($f in @('server.py','pianforge_env.py','requirements.txt','README.md')){Copy-Item -LiteralPath (Join-Path $project $f) -Destination (Join-Path $app $f)}
 Copy-Item -LiteralPath (Join-Path $project 'models\README.md') -Destination (Join-Path $app 'models\README.md')
 foreach($dir in @('engine','static','scripts')){New-Item -ItemType Directory -Path (Join-Path $app $dir) -Force|Out-Null}
-foreach($f in @('__init__.py','analyze.py','composite.py','render.py','storage.py','template_pack.py','template.py','tts.py','workshop_api.py','workshop_worker.py')){Copy-Item -LiteralPath (Join-Path $project "engine\$f") -Destination (Join-Path $app "engine\$f")}
+foreach($f in @('__init__.py','analyze.py','composite.py','output_export.py','render.py','storage.py','template_pack.py','template.py','tts.py','workshop_api.py','workshop_paths.py','workshop_worker.py')){Copy-Item -LiteralPath (Join-Path $project "engine\$f") -Destination (Join-Path $app "engine\$f")}
 foreach($f in @('bootstrap.py','desktop_prepare.py','fetch_models.py','ocr_resources.py')){Copy-Item -LiteralPath (Join-Path $project "scripts\$f") -Destination (Join-Path $app "scripts\$f")}
 foreach($f in @('app.js','env.css','env.js','index.html','style.css','workshop.css','workshop.js')){Copy-Item -LiteralPath (Join-Path $project "static\$f") -Destination (Join-Path $app "static\$f")}
 # Only add any newly authored desktop frontend file explicitly.

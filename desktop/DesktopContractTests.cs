@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Collections.Generic;
 class DesktopContractTests {
@@ -34,7 +34,23 @@ class DesktopContractTests {
             Check(!reusable.ContainsKey("PIANFORGE_FFMPEG"),"missing executable ignored");
             Check(!reusable.ContainsKey("PIANFORGE_DATA"),"cannot override user data root");
             Check(!reusable.ContainsKey("PIANFORGE_BGM_PATH"),"relative model path ignored");
-            Console.WriteLine("Desktop contract: 21 checks passed.");return 0;
+            string selected;
+            var pickerRoot=Path.Combine(Path.GetTempPath(),"pf-picker-"+Guid.NewGuid().ToString("N"));
+            var unicodeFolder=Path.Combine(pickerRoot,"自定义 素材");
+            Directory.CreateDirectory(unicodeFolder);
+            try {
+                Check(DesktopContract.TryStorageDirectory(unicodeFolder,out selected) && selected==Path.GetFullPath(unicodeFolder),"Chinese directory for native picker");
+                Check(!DesktopContract.TryStorageDirectory("relative/path",out selected),"deny relative storage directory");
+                Check(!DesktopContract.TryStorageDirectory(@"\\server\share",out selected),"deny network UNC storage directory");
+                Check(!DesktopContract.TryStorageDirectory(@"\\?\C:\Windows",out selected),"deny device path");
+                Check(!DesktopContract.TryStorageDirectory(Path.Combine(unicodeFolder,"absent"),out selected),"nonexistent directory");
+                var ordinaryFile=Path.Combine(unicodeFolder,"not-directory.txt");File.WriteAllText(ordinaryFile,"test");
+                Check(!DesktopContract.TryStorageDirectory(ordinaryFile,out selected),"file is not directory");
+                File.Delete(ordinaryFile);
+            } finally { Directory.Delete(unicodeFolder);Directory.Delete(pickerRoot); }
+            Check(DesktopContract.IsStoragePickerKind("template") && DesktopContract.IsStoragePickerKind("output"),"allowed native storage picker purposes");
+            Check(!DesktopContract.IsStoragePickerKind("arbitrary"),"deny unknown storage picker purpose");
+            Console.WriteLine("Desktop contract: 29 checks passed.");return 0;
         }catch(Exception e){Console.Error.WriteLine(e);return 1;}
     }
     static void Check(bool ok,string why){if(!ok)throw new Exception("FAILED: "+why);}

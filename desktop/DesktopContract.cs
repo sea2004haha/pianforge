@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Text;
 using System.Collections.Generic;
@@ -60,6 +60,29 @@ public static class DesktopContract
             slash = 0;
         }
         b.Append('\\', slash * 2); b.Append('"'); return b.ToString();
+    }
+
+    public static bool IsStoragePickerKind(string kind)
+    {
+        return kind=="template" || kind=="output";
+    }
+
+    // Only ordinary, existing local drive folders. Backend repeats the check,
+    // including actual write access and free space, before persisting a choice.
+    public static bool TryStorageDirectory(string input, out string directory)
+    {
+        directory=null;
+        if(String.IsNullOrWhiteSpace(input) || input.Length<3 ||
+            !Char.IsLetter(input[0]) || input[1]!=':' ||
+            (input[2]!='\\' && input[2]!='/')) return false;
+        try {
+            string full=Path.GetFullPath(input);
+            if(!Directory.Exists(full)) return false;
+            for(DirectoryInfo current=new DirectoryInfo(full);current!=null;current=current.Parent)
+                if((current.Attributes & FileAttributes.ReparsePoint)!=0) return false;
+            directory=full;
+            return true;
+        } catch {return false;}
     }
 
     public static readonly string[] AllowedReuseKeys = {

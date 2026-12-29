@@ -372,3 +372,32 @@
 .pf-novice-guide span { font-size: 12px; line-height: 1.5; color: var(--muted,#b7abbf); }
 a[data-saving] { opacity: .65; pointer-events: none; }
 @media (max-width:850px) { .desktop-mode .pf-novice-guide { grid-template-columns: 1fr; gap: 2px; } }
+
+
+/* Desktop storage and export controls; keep regular browser workflow unchanged. */
+.desktop-mode .pf-storage-card,.desktop-mode .pf-batch-export {
+  display: flex !important; flex-wrap: wrap; gap: 12px; align-items: center;
+  justify-content: space-between; margin: 0 0 16px; padding: 12px 16px;
+  border: 1px solid rgba(255,255,255,.13); background: rgba(255,255,255,.025);
+  border-radius: 12px;
+}
+.pf-storage-main { flex: 1; min-width: 240px; display:flex; flex-direction:column; gap:5px; }
+.pf-storage-path { overflow-wrap: anywhere; font-family: monospace; color: var(--text,#f5f5f5); }
+.pf-storage-hint,.pf-storage-main small { color: var(--muted,#b6abb8); font-size:12px; line-height:1.55; }
+.pf-storage-error { color:#ffb4ba; font-size:12px; line-height:1.6; overflow-wrap:anywhere; }
+.pf-storage-actions,.pf-export-toolbar,.pf-export-job-actions {display:flex; gap:8px; flex-wrap:wrap; align-items:center;}
+.desktop-mode .pf-batch-export { flex-direction:column; align-items:stretch; gap:7px; }
+.pf-export-toolbar strong { margin-right:auto; }
+.pf-export-toolbar span { color:var(--muted,#b6abb8); font-size:12px; }
+.pf-export-job { margin:5px 0; border:1px solid rgba(255,255,255,.10); padding:12px;border-radius:9px; }
+#wsExportProgress { width:100%; margin:9px 0; accent-color:#e7955b; }
+.pf-export-errors ul { list-style:none; padding:0; margin:6px 0; max-height:210px; overflow:auto; font-size:12px; line-height:1.65; }
+.pf-export-success {color:#98dcb2;overflow-wrap:anywhere;}
+.pf-export-failure {color:#ffb4ba;overflow-wrap:anywhere;}
+.desktop-mode .pf-export-select { display:block !important; padding:0 0 7px; }
+.pf-export-select label { overflow-wrap:anywhere; font-size:12px; line-height:1.5; }
+.pf-export-select input { accent-color:#ed9a62; width:16px; height:16px; }
+.pf-export-select input:focus-visible, .pf-batch-export button:focus-visible,.pf-storage-card button:focus-visible { outline:2px solid #ffb86c;outline-offset:3px; }
+.desktop-mode .pf-auto-export:not([hidden]) { display:block!important; margin:5px 0; font-size:12px; overflow-wrap:anywhere; color:#a9dfbe; }
+.desktop-mode .pf-auto-export.failed:not([hidden]) { color:#f5afb6; }
+.pf-batch-export [hidden], .pf-storage-card [hidden]{ display:none!important; }
