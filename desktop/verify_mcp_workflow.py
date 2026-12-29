@@ -128,7 +128,7 @@ async def main(root,descriptor_helper=None):
         return work/url[len("/workshop_media/"):]
 
     try:
-        health=start("initial");assert health["ok"] and health["version"]=="0.3.4"
+        health=start("initial");assert health["ok"] and health["version"]=="0.3.5"
         ff=health["ffmpeg"]
         source=inp/"自制无音轨视频.mp4"
         subprocess.run([ff,"-hide_banner","-v","error","-y","-f","lavfi","-i","color=c=0x324739:s=180x320:r=12:d=1",
@@ -199,7 +199,7 @@ async def main(root,descriptor_helper=None):
                 assert api("/api/mcp/control","POST",{"enabled":False})=={"enabled":False}
                 await call(session,"health",error_expected=True)
         stop();health=start("restart")
-        assert health["version"]=="0.3.4" and api("/api/mcp/status")=={"enabled":False}
+        assert health["version"]=="0.3.5" and api("/api/mcp/status")=={"enabled":False}
         trash_list=api("/api/workshop/trash")
         assert len(trash_list["items"])==3
         restored=api("/api/workshop/trash/restore","POST",{"items":targets})

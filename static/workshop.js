@@ -80,6 +80,7 @@
     trashBusy: false,
     trashError: '',
     trashResult: null,
+    purgePreview: null,
     mcpEnabled: null,
     mcpConfig: '',
     mcpBusy: false,
@@ -421,13 +422,26 @@
     <div class="ws-card pf-manage-card">
       <div class="ws-card-head"><div><span class="ws-kicker">可恢复操作</span><h3>回收站 <small id="wsTrashCount"></small></h3></div>
         <button class="btn btn-ghost btn-sm" id="wsTrashRefresh" type="button">重新读取</button></div>
-      <p class="ws-copy">移入回收站只让条目从库中隐藏，源视频、外置素材与原成片保留，不会释放磁盘空间。可以在这里恢复；本版不提供永久删除。</p>
+      <p class="ws-copy">移入回收站仅隐藏库条目，可恢复，不释放空间。需要释放磁盘空间时可在此彻底删除，但仅删除确认归属片炉的本地文件；外置源视频、原始素材、已经导出的独立副本等均受保护。彻底删除后不可恢复。</p>
       <div class="pf-trash-controls">
         <button id="wsTrashSelectAll" type="button" class="btn btn-ghost btn-sm" disabled>全选当前回收站</button>
         <button id="wsTrashClear" type="button" class="btn btn-ghost btn-sm" disabled>清空选择</button>
         <button id="wsRestoreSelected" type="button" class="btn btn-primary btn-sm" disabled>恢复所选（0）</button>
+        <button id="wsPurgeSelected" type="button" class="btn btn-ghost btn-sm pf-danger pf-permanent" disabled>彻底删除所选（0）</button>
+        <button id="wsPurgeAll" type="button" class="btn btn-ghost btn-sm pf-danger pf-permanent" disabled>清空回收站</button>
       </div>
       <div id="wsTrashError" class="pf-storage-error" role="status"></div>
+      <div id="wsPurgePreview" class="pf-purge-preview" aria-label="彻底删除确认" hidden>
+        <h4>核对范围后再确认彻底删除</h4>
+        <div id="wsPurgePreviewSummary" role="status"></div>
+        <p>本次将永久删除预览所列的片炉自有文件及库条目，操作不可撤销。预计释放空间不是实际结果；外置源文件、用户原始素材和已导出的独立副本不会删除。</p>
+        <div id="wsPurgePreviewItems"></div>
+        <div id="wsPurgePreviewRetained"></div>
+        <div class="pf-trash-controls">
+          <button id="wsPurgeCancel" type="button" class="btn btn-ghost btn-sm">取消</button>
+          <button id="wsPurgeConfirm" type="button" class="btn btn-ghost btn-sm pf-purge-confirm">确认彻底删除</button>
+        </div>
+      </div>
       <div id="wsTrashEmpty" class="pf-trash-empty" hidden>回收站为空。</div>
       <div id="wsTrashList" class="pf-trash-list"></div>
     </div>
@@ -477,6 +491,7 @@
   function setTab(tab) {
     if (!['templates', 'generate', 'outputs', 'trash', 'mcp'].includes(tab)) return;
     if (['trash','mcp'].includes(tab) && !desktopReady()) return;
+    if (tab !== 'trash' && !S.trashBusy) S.purgePreview = null;
     S.tab = tab;
     syncTabUI();
     if (desktopReady() && !S.storage) loadStorage();
@@ -1130,7 +1145,7 @@
   }
   function renderTrashControls() {
     if (!root || !desktopReady()) return;
-    const blocked = !!trashBlocked() || S.trashBusy;
+    const blocked = !!trashBlocked() || S.trashBusy || !!S.purgePreview;
     for (const [kind,id] of [['template','wsTrashTemplates'],['background','wsTrashBackgrounds'],['output','wsTrashOutputs']]) {
       const btn = $('#'+id);
       if (!btn) continue;
@@ -1146,6 +1161,7 @@
     for (const btn of $$('[data-action="delete-template"],[data-action="delete-bg"],[data-action="delete-job"]',root)) {
       btn.disabled = blocked;
     }
+    renderTrashSelection(); renderPurgePreview();
   }
   function renderTrashFeedback() {
     const box = $('#wsTrashActionResult');
@@ -1155,13 +1171,24 @@
     if (!result) return;
     box.replaceChildren();
     const title = document.createElement('strong');
-    title.textContent = (result.restore ? '恢复结果：' : '回收站操作结果：') +
-      '成功 ' + result.done + ' 条，失败 ' + result.failed + ' 条。未释放磁盘空间。';
+    title.textContent = result.uncertain
+      ? '彻底删除结果未确认，请刷新回收站确认当前状态；无法确认实际释放空间。'
+      : (result.purge ? '彻底删除结果：' : (result.restore ? '恢复结果：' : '回收站操作结果：')) +
+        '成功 ' + result.done + ' 条，失败 ' + result.failed + ' 条。' +
+        (result.purge ? '实际释放 ' + fmtBytes(result.releasedBytes) + '。' : '未释放磁盘空间。');
     box.append(title);
     for (const item of (result.items || []).filter(x=>x.status==='failed')) {
       const line = document.createElement('p');
       line.textContent = (item.label || trashLabel(item)) + '：' + (item.message || '未成功，稍后重试');
       box.append(line);
+    }
+    if (result.purge && result.retained?.length) {
+      for (const item of result.retained) {
+        const line = document.createElement('p');
+        line.textContent = '保护保留：' + (item.label || trashLabel(item)) + ' — ' +
+          (item.reason || item.message || '受保护文件未删除') + (item.path ? ' · ' + item.path : '');
+        box.append(line);
+      }
     }
     if (result.error) {
       const line = document.createElement('p'); line.textContent = result.error; box.append(line);
@@ -1174,11 +1201,21 @@
     const keys = new Set(S.trashItems.map(trashKey).filter(Boolean));
     for (const key of [...S.trashSelection]) if (!keys.has(key)) S.trashSelection.delete(key);
     for (const box of $$('input[data-trash-key]',list)) box.checked = S.trashSelection.has(box.dataset.trashKey);
-    $('#wsTrashSelectAll').disabled = S.trashBusy || !keys.size;
-    $('#wsTrashClear').disabled = S.trashBusy || !S.trashSelection.size;
-    const restore = $('#wsRestoreSelected'); restore.disabled = S.trashBusy || !S.trashSelection.size;
+    const unavailable = S.trashBusy || !!S.purgePreview;
+    const blocked = unavailable || !!trashBlocked();
+    $('#wsTrashSelectAll').disabled = unavailable || !keys.size;
+    $('#wsTrashClear').disabled = unavailable || !S.trashSelection.size;
+    const restore = $('#wsRestoreSelected'); restore.disabled = unavailable || !S.trashSelection.size;
     restore.textContent = '恢复所选（' + S.trashSelection.size + '）';
-    for (const button of $$('[data-action="restore-trash-one"]',list)) button.disabled = S.trashBusy;
+    for (const input of $$('input[data-trash-key]',list)) input.disabled = unavailable;
+    for (const button of $$('[data-action="restore-trash-one"]',list)) button.disabled = unavailable;
+    const selected = $('#wsPurgeSelected'); selected.disabled = blocked || !S.trashSelection.size;
+    selected.textContent = '彻底删除所选（' + S.trashSelection.size + '）';
+    $('#wsPurgeAll').disabled = blocked || !S.trashLoaded || !keys.size;
+    for (const button of $$('[data-action="purge-trash-one"]',list)) button.disabled = blocked;
+    for (const button of [selected,$('#wsPurgeAll'),...$$('[data-action="purge-trash-one"]',list)]) {
+      button.title = trashBlocked() ? '请等待生成或导出结束后再彻底删除' : '需要预览并明确确认；不可撤销';
+    }
   }
   function trashDate(value) {
     if (!value) return '时间未记录';
@@ -1199,9 +1236,11 @@
         '<strong>' + esc(item.name || trashLabel(item)) + '</strong></label><div>' +
         esc(kindNames[item.kind] || '') + ' · ' + esc(trashDate(item.deleted_at)) + '</div>' +
         (item.original_path ? '<div class="pf-original-path">原位置：' + esc(item.original_path) + '</div>' : '') +
-        '<button type="button" class="btn btn-ghost btn-sm" data-action="restore-trash-one" data-trash-key="' + esc(key) + '">恢复</button></article>';
+        '<div class="pf-trash-row-actions"><button type="button" class="btn btn-ghost btn-sm" data-action="restore-trash-one" data-trash-key="' + esc(key) + '">恢复</button>' +
+        '<button type="button" class="btn btn-ghost btn-sm pf-danger pf-permanent" data-action="purge-trash-one" data-trash-key="' + esc(key) + '">彻底删除</button></div></article>';
     }).join('');
     renderTrashSelection();
+    renderPurgePreview();
     renderTrashFeedback();
   }
   async function loadTrash(force = false) {
@@ -1222,7 +1261,7 @@
     return S.trashLoading;
   }
   async function applyTrash(refs, restore = false) {
-    if (!desktopReady() || S.trashBusy) return;
+    if (!desktopReady() || S.trashBusy || S.purgePreview) return;
     const clean = [...new Map(refs.map(trashRef).filter(Boolean).map(ref=>[trashKey(ref),ref])).values()];
     if (!clean.length) return;
     if (!restore) {
@@ -1254,6 +1293,106 @@
     } finally {
       S.trashBusy = false;
       renderTrashFeedback(); renderTrashControls(); renderTrashSelection();
+    }
+  }
+
+  // ------------------------------------------------------------ one-time permanent deletion preview
+  function purgeLabel(item) {
+    return item.name || item.label || S.trashItems.find(it=>trashKey(it)===trashKey(item))?.name || trashLabel(item);
+  }
+  function renderPurgePreview() {
+    const box = $('#wsPurgePreview');
+    if (!box) return;
+    const snapshot = S.purgePreview;
+    box.hidden = !snapshot;
+    if (!snapshot) return;
+    $('#wsPurgePreviewSummary').textContent = '本次快照：' + snapshot.items.length + ' 条 · 预计释放 ' +
+      fmtBytes(snapshot.estimatedBytes) + ' · ' + snapshot.protected + ' 条涉及受保护或保留文件。';
+    $('#wsPurgePreviewItems').innerHTML = '<p>待彻底删除的快照条目：</p><ul>' +
+      snapshot.items.map(item=>'<li>' + esc(purgeLabel(item)) + '</li>').join('') + '</ul>';
+    $('#wsPurgePreviewRetained').innerHTML = snapshot.retained.length
+      ? '<p>受保护、不会删除的内容：</p><ul>' + snapshot.retained.map(item =>
+        '<li>' + esc(purgeLabel(item)) + ' — ' + esc(item.reason || item.message || '受保护') +
+        (item.path ? ' · ' + esc(item.path) : '') + '</li>').join('') + '</ul>'
+      : '';
+    const confirm = $('#wsPurgeConfirm');
+    confirm.disabled = S.trashBusy || !!trashBlocked();
+    confirm.title = trashBlocked() ? '生成或导出仍在运行，请稍后重新预览' : '仅删除本次快照中的条目';
+    $('#wsPurgeCancel').disabled = S.trashBusy;
+  }
+  async function previewPurge(refs = [], all = false) {
+    if (!desktopReady() || S.trashBusy || S.purgePreview || trashBlocked()) return;
+    const clean = [...new Map(refs.map(trashRef).filter(Boolean).map(ref=>[trashKey(ref),ref])).values()];
+    if (!all && !clean.length) return;
+    S.trashBusy = true;
+    S.trashError = '';
+    renderTrashControls();
+    try {
+      const data = await api('/api/workshop/trash/purge-preview',{method:'POST',body:all ? {all:true} : {all:false,items:clean}});
+      // The server normalizes scope. Reject invalid/ambiguous preview data, and never
+      // convert an "all" preview back into an "all" destructive request.
+      const snapshot = Array.isArray(data.items) ? data.items.map(trashRef) : [];
+      const count = Number(data.count), estimated = Number(data.estimated_bytes), protectedCount = Number(data.protected);
+      if (snapshot.some(ref=>!ref) || new Set(snapshot.map(trashKey)).size !== snapshot.length ||
+          count !== snapshot.length || !Number.isFinite(estimated) || estimated < 0 ||
+          !Number.isFinite(protectedCount) || protectedCount < 0 ||
+          typeof data.preview_token !== 'string' || !data.preview_token) throw new Error('服务没有返回完整有效的删除快照，未执行删除');
+      if (!all && snapshot.some(ref=>!clean.some(x=>trashKey(x)===trashKey(ref)))) throw new Error('预览包含未选择的条目，已停止');
+      if (!snapshot.length) {
+        toast('回收站没有可彻底删除的条目','info');
+        await loadTrash(true);
+        return;
+      }
+      if (S.tab !== 'trash') return;
+      S.purgePreview = {items:snapshot,estimatedBytes:estimated,protected:protectedCount,
+        retained:Array.isArray(data.retained) ? data.retained : [],token:data.preview_token};
+    } catch (err) {
+      S.trashError = '无法准备彻底删除：' + (err.message || String(err)) + '。未执行永久删除，请刷新后重试。';
+    } finally {
+      S.trashBusy = false;
+      renderTrash(); renderTrashControls();
+      if (S.purgePreview) $('#wsPurgeCancel')?.focus();
+    }
+  }
+  function cancelPurge() {
+    if (S.trashBusy) return;
+    S.purgePreview = null;
+    renderTrashSelection(); renderTrashControls(); renderPurgePreview();
+  }
+  async function applyPurge() {
+    const snapshot = S.purgePreview;
+    if (!desktopReady() || !snapshot?.items.length || S.trashBusy || trashBlocked()) return;
+    const labels = new Map(snapshot.items.map(ref=>[trashKey(ref),purgeLabel(ref)]));
+    S.trashBusy = true;
+    S.trashError = '';
+    renderTrashControls();
+    try {
+      const result = await api('/api/workshop/trash/purge',{method:'POST',
+        body:{items:snapshot.items,confirm:true,preview_token:snapshot.token}});
+      const released = Number(result.released_bytes ?? result.space_freed_bytes);
+      if (!Array.isArray(result.removed) || !Array.isArray(result.failed) ||
+          !Number.isFinite(released) || released < 0) throw new Error('删除结果缺少有效的实盘统计');
+      const removed = result.removed.map(trashRef).filter(Boolean);
+      const failed = result.failed.map(item=>({...item,status:'failed',label:labels.get(trashKey(item))}));
+      const retained = (Array.isArray(result.retained) ? result.retained : []).map(item=>({...item,label:labels.get(trashKey(item))}));
+      const removedKeys = new Set(removed.map(trashKey));
+      S.trashItems = S.trashItems.filter(item=>!removedKeys.has(trashKey(item)));
+      for (const item of removed) S.trashSelection.delete(trashKey(item));
+      for (const item of failed) if (trashKey(item)) S.trashSelection.add(trashKey(item));
+      S.trashResult = {purge:true,done:removed.length,failed:failed.length,items:failed,releasedBytes:released,retained};
+      toast('彻底删除：成功 ' + removed.length + ' 条，失败 ' + failed.length + ' 条；实际释放 ' + fmtBytes(released),
+        failed.length ? 'err' : 'ok',7500);
+    } catch (err) {
+      // A connection failure may occur after server execution. Never imply that no
+      // files were deleted or that the estimated amount was released.
+      S.trashResult = {purge:true,uncertain:true,items:[],error:'请求结果未确认：' + (err.message || String(err)) + '。请重新读取后再发起新的预览。'};
+    } finally {
+      S.purgePreview = null;
+      try { await loadTrash(true); await loadAll(); }
+      finally {
+        S.trashBusy = false;
+        renderTrash(); renderTrashControls(); renderTrashFeedback();
+      }
     }
   }
 
@@ -1901,6 +2040,11 @@
         if (item) applyTrash([item],true);
         return;
       }
+      if (action === 'purge-trash-one') {
+        const item = S.trashItems.find(it=>trashKey(it)===actionEl.dataset.trashKey);
+        if (item) previewPurge([item]);
+        return;
+      }
       if (action === 'reuse-output') { reuseOutput(actionEl.dataset.tid, actionEl.dataset.bid); return; }
       if (action === 'choose-storage') { changeStorage(actionEl.dataset.kind); return; }
       if (action === 'reset-storage') { changeStorage(actionEl.dataset.kind,true); return; }
@@ -1932,6 +2076,12 @@
     if (el.closest('#wsRestoreSelected')) {
       applyTrash(S.trashItems.filter(it=>S.trashSelection.has(trashKey(it))),true); return;
     }
+    if (el.closest('#wsPurgeSelected')) {
+      previewPurge(S.trashItems.filter(it=>S.trashSelection.has(trashKey(it)))); return;
+    }
+    if (el.closest('#wsPurgeAll')) { previewPurge([],true); return; }
+    if (el.closest('#wsPurgeCancel')) { cancelPurge(); return; }
+    if (el.closest('#wsPurgeConfirm')) { applyPurge(); return; }
     if (el.closest('#wsMcpRefresh')) { loadMcp(); return; }
     if (el.closest('#wsMcpEnable')) { changeMcp('mcpEnable'); return; }
     if (el.closest('#wsMcpDisable')) { changeMcp('mcpDisable'); return; }

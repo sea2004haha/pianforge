@@ -436,7 +436,7 @@ internal sealed class MainWindow : Form
                 if(proof!="null" && proof!="undefined")break;await Task.Delay(250);
             }
             var parsed=json.DeserializeObject(proof) as Dictionary<string,object>;
-            bool ok=parsed!=null && Field(parsed,"version")=="0.3.4" &&
+            bool ok=parsed!=null && Field(parsed,"version")=="0.3.5" &&
                 new[]{"ready","bridge","health","storagePicker","storage","template","output","batch","trash","mcpControls","mcpDefault","desktopMode"}.All(key=>Field(parsed,key)=="True");
             // Only the explicitly selected, dedicated integration-test installation may temporarily exercise opt-in.
             // Normal app starts, ordinary smoke checks and production installations never enable MCP automatically.

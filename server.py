@@ -39,7 +39,7 @@ JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 ANALYZE_LOCK = threading.Lock()  # OCR / ASR / 分割模型是进程级缓存，拆解任务串行执行更稳
 
-app = FastAPI(title="片炉 PianForge", version="0.3.4")
+app = FastAPI(title="片炉 PianForge", version="0.3.5")
 if os.environ.get("PIANFORGE_DESKTOP") != "1":
     # Legacy source/browser mode is unchanged. Installed desktop is private
     # to the owning app's WebView; all resources require the ephemeral token.
@@ -246,7 +246,7 @@ def index():
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "name": "片炉 PianForge", "version": "0.3.4", "ffmpeg": FFMPEG, "font": font_path(), "voices": len(VOICES),
+    return {"ok": True, "name": "片炉 PianForge", "version": "0.3.5", "ffmpeg": FFMPEG, "font": font_path(), "voices": len(VOICES),
             "environment_ready": ENV_MANAGER.payload()["ready"]}
 
 

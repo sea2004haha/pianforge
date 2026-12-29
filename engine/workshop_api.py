@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -144,6 +145,19 @@ class TrashReq(BaseModel):
     items: list[TrashRef] = Field(min_length=1, max_length=600)
 
 
+class PurgePreviewReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[TrashRef] = Field(default_factory=list, max_length=600)
+    all: bool = Field(default=False, strict=True)
+
+
+class PurgeReq(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[TrashRef] = Field(min_length=1, max_length=10000)
+    confirm: bool = Field(strict=True)
+    preview_token: str = Field(min_length=32, max_length=64)
+
+
 class ExportItemReq(BaseModel):
     job_id: str
     idx: int = Field(gt=0)
@@ -195,6 +209,7 @@ class WorkshopService:
         self._export_jobs: dict[str, set[str]] = {}
         self._load()
         self.trash_file = self.root / "trash.json"
+        self._purge_previews = {}
         self._trash = {}
         if self.trash_file.exists():
             saved_trash = json.loads(self.trash_file.read_text(encoding="utf-8"))
@@ -614,6 +629,9 @@ class WorkshopService:
                 raise HTTPException(404, "只能删除已完成的成片")
             name = it.get("download_name") or name
         if not restore:
+            if kind == "job" and any(v.get("kind") == "output" and v.get("job_id") == rid and v.get("purging")
+                                     for v in self._trash.values()):
+                raise HTTPException(409, "有成片的永久删除尚未完成，请先完成该成片")
             if kind in ("job", "output") and self._job_busy(rec):
                 raise HTTPException(409, "任务正在生成或导出，请完成后再删除")
             if kind == "template" and (rid in self._prep_running or rec.get("status") in ("queued", "extracting")):
@@ -629,7 +647,13 @@ class WorkshopService:
 
     def trash_view(self) -> dict:
         with self.lock:
-            items = sorted(copy.deepcopy(list(self._trash.values())), key=lambda x:x["deleted_at"], reverse=True)
+            items = sorted((copy.deepcopy(v) for v in self._trash.values()
+                            if not v.get("purged") and not (v.get("kind") == "output" and
+                                self._trash.get("job:" + v.get("job_id", ""), {}).get("purged"))),
+                           key=lambda x:x["deleted_at"], reverse=True)
+            for item in items:
+                item.pop("purge_files", None)
+                item.pop("purge_retained", None)
             return {"items":items, "total":len(items), "space_freed_bytes":0}
 
     def trash_change(self, items: list[dict], *, restore: bool = False) -> dict:
@@ -643,6 +667,9 @@ class WorkshopService:
                 clean = {k:ref[k] for k in ("kind","id","job_id","idx") if ref.get(k) is not None}
                 try:
                     key = self._trash_key(ref)
+                    existing = self._trash.get(key, {})
+                    if existing.get("purged") or existing.get("purging"):
+                        raise HTTPException(409, "条目已开始永久删除，不能恢复")
                     rec = self._trash_record(ref, restore=restore)
                     updated = dict(self._trash)
                     if restore:
@@ -658,6 +685,358 @@ class WorkshopService:
                                         error_code=exc.status_code if isinstance(exc, HTTPException) else 500))
         done = sum(r["status"] == "done" for r in results)
         return {"items":results, "done":done, "failed":len(results)-done, "space_freed_bytes":0}
+
+    @staticmethod
+    def _is_managed_leaf(path: Path, directory: Path, prefix: str, extensions: set[str]) -> bool:
+        p = Path(path)
+        return (p.is_absolute() and p.parent == directory.absolute() and
+                re.fullmatch(prefix + r"_[0-9a-f]{8}", p.stem) is not None and p.suffix.lower() in extensions)
+
+    @staticmethod
+    def _purge_ref(entry: dict) -> dict:
+        return {k:entry[k] for k in ("kind","id","job_id","idx") if k in entry}
+
+    @staticmethod
+    def _path_key(path) -> str:
+        if not path:
+            return ""
+        try:
+            return os.path.normcase(str(Path(path).resolve()))
+        except (ValueError, OSError):
+            return ""
+
+    @staticmethod
+    def _purge_file_info(path: Path) -> dict | None:
+        # Inspect every lexical ancestor before resolving the leaf; never follow
+        # junctions, symlinks or other Windows reparse points.
+        safe = check_path_components(path, allow_missing=True)
+        if safe != path.absolute():
+            raise ValueError("路径不安全（可能是链接或连接点），已保留")
+        try:
+            st = safe.lstat()
+        except FileNotFoundError:
+            return None
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or
+                getattr(st, "st_file_attributes", 0) & 0x400):
+            raise ValueError("非普通文件或存在硬链接，已保留")
+        return {"path":str(safe), "size":st.st_size, "dev":st.st_dev, "ino":st.st_ino, "mtime":st.st_mtime_ns}
+
+    @staticmethod
+    def _purge_meta(path: Path) -> dict:
+        try:
+            info = WorkshopService._purge_file_info(path)
+            if info and info["size"] <= 256 * 1024:
+                value = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(value, dict):
+                    return value
+        except (ValueError, OSError):
+            pass
+        return {}
+
+    def _purge_owner(self, ref: dict) -> dict:
+        kind = ref["kind"]
+        rid = ref.get("job_id") if kind == "output" else ref["id"]
+        records = self.templates if kind == "template" else self.backgrounds if kind == "background" else self.jobs
+        rec = next((r for r in records if r.get("id") == rid), None)
+        if rec is None or rec.get("builtin"):
+            raise HTTPException(409, "无法确认条目所有权")
+        if kind in ("job", "output") and self._job_busy(rec):
+            raise HTTPException(409, "素材或任务仍在准备、生成或导出")
+        if kind == "job" and any(v.get("kind") == "output" and v.get("job_id") == rid and v.get("purging")
+                                 for v in self._trash.values()):
+            raise HTTPException(409, "有成片的永久删除尚未完成，请先完成该成片")
+        if kind == "output":
+            if self._hidden("job", rid):
+                raise HTTPException(409, "请先恢复所属任务，再单独永久删除成片")
+            if not any(it.get("idx") == ref["idx"] and it.get("status") == "done" for it in rec.get("items", [])):
+                raise HTTPException(409, "无法确认条目所有权")
+        if kind in ("template","background"):
+            if kind == "template" and (rid in self._prep_running or rec.get("status") in ("queued","extracting")):
+                raise HTTPException(409, "素材或任务仍在准备、生成或导出")
+            if any(it.get(kind+"_id") == rid and (it.get("status") in ("pending","running") or
+                       (j.get("id"),it.get("idx")) in self._gen_running)
+                   for j in self.jobs for it in j.get("items", [])):
+                raise HTTPException(409, "素材或任务仍在准备、生成或导出")
+        return rec
+
+    def _purge_referenced(self, path: Path, ref: dict, owner: dict) -> bool:
+        target = self._path_key(path)
+        if not target:
+            return True
+        for t in self.templates:
+            same = ref["kind"] == "template" and t is owner
+            if self._path_key(t.get("source_path")) == target and not (
+                    same and self._path_key(t.get("owned_upload_path"))==target
+                    and self._is_managed_leaf(path,self.uploads_dir,"t",VIDEO_EXTS)):
+                return True
+            if self._trash.get("template:"+t["id"],{}).get("purged"):
+                continue
+            if same:
+                continue
+            tdir = self._path_key(t.get("asset_dir") or self.templates_dir/t["id"])
+            if tdir and (target == tdir or target.startswith(tdir + os.sep)):
+                return True
+        for b in self.backgrounds:
+            same=ref["kind"] == "background" and b is owner
+            if self._path_key(b.get("path")) == target and not (
+                    same and self._is_managed_leaf(path,self.bg_files,"b",IMAGE_EXTS|VIDEO_EXTS)
+                    and (path.stem==b["id"] or self._path_key(b.get("owned_upload_path"))==target)):
+                return True
+            if self._trash.get("background:"+b["id"],{}).get("purged") or same:
+                continue
+            thumb = b.get("thumb")
+            if thumb and self._path_key(self.root / thumb) == target:
+                return True
+        # Exported copies are user files even if a destination is unexpectedly
+        # inside a generated area. Never delete any recorded export path.
+        for j in self.jobs:
+            for it in j.get("items", []):
+                if self._path_key(it.get("export_path")) == target:
+                    return True
+                own = j is owner and (ref["kind"] == "job" or
+                                     ref["kind"] == "output" and ref["idx"] == it.get("idx"))
+                if own:
+                    continue
+                for field in ("output_url","download_url","poster_url"):
+                    value = it.get(field,"")
+                    if isinstance(value,str) and value.startswith("/workshop_media/") and self._path_key(self.root/value.removeprefix("/workshop_media/")) == target:
+                        return True
+        return False
+
+    def _purge_bounds(self, ref: dict, rec: dict) -> set[Path]:
+        """Only fixed app-generated filenames in their own registered roots."""
+        kind = ref["kind"]
+        out = set()
+        if kind == "template":
+            rid = rec["id"]
+            tdir = Path(rec.get("asset_dir") or self.templates_dir/rid)
+            if tdir.is_absolute() and tdir.name == rid and (
+                    tdir == self.templates_dir/rid or rec.get("asset_custom")):
+                # External marker checked separately before any candidates/read;
+                # retry cannot bypass the exact owner marker.
+                if tdir != self.templates_dir/rid:
+                    try:
+                        marker = tdir/".pianforge-template"
+                        m = self._purge_file_info(marker)
+                        if not m or m["size"] != len(rid) or marker.read_text(encoding="ascii") != rid:
+                            raise ValueError("marker")
+                        self._external_dir(tdir.parent, writable=False)
+                    except (ValueError,OSError,UnicodeError):
+                        tdir = None
+                if tdir:
+                    out.update(tdir/n for n in ("clean.jpg","thumb.jpg","matte.png","matte_meta.json"))
+                    out.update(tdir/"pack"/n for n in ("foreground.mkv","foreground.webm","audio.m4a","audio.mp3","pack.json"))
+            source=Path(rec.get("source_path") or ".")
+            if rec.get("owned_upload_path")==str(source) and self._is_managed_leaf(source,self.uploads_dir,"t",VIDEO_EXTS):
+                out.add(source)
+        elif kind == "background":
+            source=Path(rec.get("path") or ".")
+            if self._is_managed_leaf(source,self.bg_files,"b",IMAGE_EXTS|VIDEO_EXTS) and (
+                    source.stem==rec["id"] or rec.get("owned_upload_path")==str(source)):
+                out.add(source)
+            if rec.get("thumb")==f"backgrounds/thumbs/{rec['id']}.jpg":
+                out.add(self.bg_thumbs/(rec["id"]+".jpg"))
+        else:
+            for it in rec.get("items", []):
+                idx=it.get("idx")
+                if type(idx) is not int or idx<1 or (kind=="output" and idx!=ref["idx"]):
+                    continue
+                if self._trash.get(f"output:{rec['id']}:{idx}",{}).get("purged"):
+                    continue
+                for field,name in (("output_url","output.mp4"),("poster_url","poster.jpg")):
+                    rel=f"jobs/{rec['id']}/item_{idx:03}/{name}"
+                    if it.get("status")=="done" and it.get(field)=="/workshop_media/"+rel:
+                        out.add(self.root/rel)
+        return out
+
+    def _purge_plan(self, ref: dict, entry: dict) -> dict:
+        rec = self._purge_owner(ref)
+        bounds = self._purge_bounds(ref,rec)
+        retained=copy.deepcopy(entry.get("purge_retained",[])) if entry.get("purging") else []
+        files=[]
+        def keep(path,why):
+            retained.append(dict(ref, path=str(path), reason=why))
+        candidates=set(bounds)
+        if entry.get("purging"):
+            # A crash or unlink failure leaves the exact original identities;
+            # do not discover new files or require already deleted manifests.
+            candidates = {Path(f["path"]) for f in entry.get("purge_files",[])}
+        elif ref["kind"]=="template":
+            tdir=Path(rec.get("asset_dir") or self.templates_dir/rec["id"])
+            source=Path(rec.get("source_path") or ".")
+            if source not in bounds:
+                keep(source,"原始素材或来源不明确的上传文件已保留")
+            matte=self._purge_meta(tdir/"matte_meta.json") if tdir/"matte_meta.json" in bounds else {}
+            matte_ok=bool(rec.get("prepared_at") and self._path_key(matte.get("source_video"))==self._path_key(rec.get("source_path")) and
+                          all(matte.get(key)==name for key,name in (("clean_file","clean.jpg"),("thumb_file","thumb.jpg"),("matte_file","matte.png"))))
+            for name in ("clean.jpg","thumb.jpg","matte.png","matte_meta.json"):
+                path=tdir/name
+                if not matte_ok:
+                    candidates.discard(path)
+                    if path in bounds:
+                        try:
+                            if self._purge_file_info(path) is not None:
+                                keep(path,"无法确认是应用生成的文件，已保留")
+                        except (ValueError,OSError):
+                            keep(path,"无法确认是应用生成的文件，已保留")
+            pack=load_pack(tdir) if tdir/"pack"/"pack.json" in bounds else None
+            pack_ok=pack and self._path_key(pack.get("source_video"))==self._path_key(rec.get("source_path"))
+            names={"pack.json",pack.get("foreground")} if pack_ok else set()
+            if pack_ok and pack.get("has_audio"):names.add(pack.get("audio_file"))
+            for name in ("foreground.mkv","foreground.webm","audio.m4a","audio.mp3","pack.json"):
+                path=tdir/"pack"/name
+                if name not in names:
+                    candidates.discard(path)
+                    if path in bounds:
+                        try:
+                            if self._purge_file_info(path) is not None:
+                                keep(path,"无法确认是应用生成的文件，已保留")
+                        except (ValueError,OSError):
+                            keep(path,"无法确认是应用生成的文件，已保留")
+            # No walking user trees; unknown entries remain.
+            keep(tdir,"目录及其中未识别文件已保留，不递归删除")
+        elif ref["kind"]=="background":
+            source=Path(rec.get("path") or ".")
+            if source not in bounds:keep(source,"原始素材或来源不明确的上传文件已保留")
+        else:
+            for it in rec.get("items", []):
+                if ref["kind"]=="output" and it.get("idx")!=ref["idx"]:continue
+                if it.get("export_path"):keep(it["export_path"],"用户已导出的副本已保留")
+                keep(self.jobs_dir/rec["id"]/f"item_{it.get('idx',0):03}","目录及其中未识别文件已保留，不递归删除")
+        old={f["path"]:f for f in entry.get("purge_files",[])}
+        # Delete media before provenance JSON, so partial retries preserve
+        # manifest evidence as long as possible. Individual plan is durable.
+        for path in sorted(candidates,key=lambda p:(p.suffix==".json",str(p))):
+            if path not in bounds:
+                keep(path,"无法确认是应用生成的文件，已保留");continue
+            try:
+                info=self._purge_file_info(path)
+                if info is None:continue
+                if self._purge_referenced(path,ref,rec):
+                    keep(path,"其他素材或成片仍引用此文件，已保留");continue
+                if entry.get("purging") and old.get(str(path))!=info:
+                    keep(path,"文件身份或内容已经变化，请重新检查");continue
+                files.append(info)
+            except (ValueError,OSError):
+                keep(path,"路径不安全（可能是链接或连接点），已保留")
+        return {"ref":ref,"deleted_at":entry["deleted_at"],"files":files,"retained":retained}
+
+    def _purge_snapshot(self, refs: list[dict]) -> list[dict]:
+        if not refs or len(refs)>10000:
+            raise HTTPException(400,"清空回收站最多支持10000条，请分批处理")
+        keys=[self._trash_key(ref) for ref in refs]
+        if len(keys)!=len(set(keys)):
+            raise HTTPException(400,"删除清单中有重复条目")
+        plans=[]
+        for ref,key in zip(refs,keys):
+            entry=self._trash.get(key)
+            if not entry or entry.get("purged"):
+                raise HTTPException(409,"预览已失效或文件发生变化，请重新预览确认")
+            plans.append(self._purge_plan(ref,entry))
+        return plans
+
+    def purge_preview(self, refs: list[dict], *, all: bool=False) -> dict:
+        with self.lock:
+            if not all and len(refs)>600:
+                raise HTTPException(400,"单次指定删除最多600条，请分批处理")
+            if all and refs:
+                raise HTTPException(400,"清空回收站和指定条目不能同时使用")
+            if all:
+                refs=[self._purge_ref(v) for v in self.trash_view()["items"]]
+            # A selected parent includes all its children. Normalize once,
+            # preventing overlapping physical deletion and double accounting.
+            parents={r.get("id") for r in refs if r.get("kind")=="job"}
+            refs=[r for r in refs if not (r.get("kind")=="output" and r.get("job_id") in parents)]
+            plans=self._purge_snapshot(refs)
+            token=uuid.uuid4().hex
+            now=_now()
+            self._purge_previews={k:v for k,v in self._purge_previews.items() if v[0]>now}
+            if len(self._purge_previews)>=128:self._purge_previews.pop(next(iter(self._purge_previews)))
+            self._purge_previews[token]=(now+600,copy.deepcopy(plans))
+            retained=[r for plan in plans for r in plan["retained"]]
+            return {"items":refs,"count":len(refs),"estimated_bytes":sum(f["size"] for plan in plans for f in plan["files"]),
+                    "protected":sum(bool(plan["retained"]) for plan in plans),"retained":retained,"preview_token":token}
+
+    def _purge_unlink(self, path: Path, info: dict) -> None:
+        with _guard_directories(path.parent):
+            if self._purge_file_info(path)!=info:
+                raise ValueError("文件身份或内容已经变化，请重新检查")
+            if os.name!="nt":
+                path.unlink()
+                return
+            # Open the actual leaf with DELETE access and no writer/deleter
+            # sharing; verify the opened inode and mark that handle for
+            # deletion, not a potentially swapped path.
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+            k32=ctypes.WinDLL("kernel32",use_last_error=True)
+            create=k32.CreateFileW
+            create.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+            create.restype=wintypes.HANDLE
+            close=k32.CloseHandle;close.argtypes=[wintypes.HANDLE];close.restype=wintypes.BOOL
+            handle=create(str(path),0x10000|0x80,0x1,None,3,0x00200000,None)
+            if handle in (None,ctypes.c_void_p(-1).value):
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                fd=msvcrt.open_osfhandle(handle,os.O_RDONLY)
+            except Exception:
+                close(handle);raise
+            try:
+                st=os.fstat(fd)
+                if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or getattr(st,"st_file_attributes",0)&0x400 or
+                        (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)!=(info["dev"],info["ino"],info["size"],info["mtime"])):
+                    raise ValueError("文件身份或内容已经变化，请重新检查")
+                disposition=wintypes.BOOL(True)
+                mark=k32.SetFileInformationByHandle
+                mark.argtypes=[wintypes.HANDLE,ctypes.c_int,ctypes.c_void_p,wintypes.DWORD]
+                mark.restype=wintypes.BOOL
+                if not mark(handle,4,ctypes.byref(disposition),ctypes.sizeof(disposition)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                os.close(fd)
+            if path.exists():
+                raise OSError("文件仍处于系统删除等待状态，请稍后重试")
+
+    def purge(self, refs: list[dict], token: str, *, confirm: bool) -> dict:
+        if confirm is not True:
+            raise HTTPException(400,"永久删除必须明确确认")
+        with self.lock:
+            snapshot=self._purge_previews.pop(token,None)
+            if not snapshot or snapshot[0]<_now() or refs!=[p["ref"] for p in snapshot[1]]:
+                raise HTTPException(409,"预览已失效或文件发生变化，请重新预览确认")
+            plans=self._purge_snapshot(refs)
+            if plans!=snapshot[1]:
+                raise HTTPException(409,"预览已失效或文件发生变化，请重新预览确认")
+            removed=[];failed=[];retained=[];released=0
+            for plan in plans:
+                ref=plan["ref"];key=self._trash_key(ref)
+                item=self._trash[key]
+                retained.extend(plan["retained"])
+                try:
+                    started=dict(item,purging=True,purge_files=item.get("purge_files") or plan["files"],purge_retained=plan["retained"])
+                    updated=dict(self._trash);updated[key]=started
+                    _atomic_write(self.trash_file,updated);self._trash=updated
+                    for info in plan["files"]:
+                        self._purge_unlink(Path(info["path"]),info)
+                        released+=info["size"]
+                    updated=dict(self._trash)
+                    finished=dict(started,purged=True,purging=False)
+                    finished.pop("purge_files",None)
+                    finished.pop("purge_retained",None)
+                    updated[key]=finished
+                    if ref["kind"]=="job":
+                        for k,v in list(updated.items()):
+                            if v.get("kind")=="output" and v.get("job_id")==ref["id"]:
+                                # Parent purge permanently covers every child.
+                                updated[k]=dict(v,purged=True,purging=False)
+                                updated[k].pop("purge_files",None)
+                                updated[k].pop("purge_retained",None)
+                    _atomic_write(self.trash_file,updated);self._trash=updated
+                    removed.append(ref)
+                except (ValueError,OSError) as exc:
+                    failed.append(dict(ref,message=str(exc)))
+            return {"removed":removed,"failed":failed,"released_bytes":released,"space_freed_bytes":released,"retained":retained}
 
     def _legacy_trash(self, kind: str, rid: str) -> dict:
         result = self.trash_change([{"kind":kind, "id":rid}])["items"][0]
@@ -708,7 +1087,8 @@ class WorkshopService:
             raise HTTPException(400, "这个路径下没有找到视频文件（支持 mp4/mov/mkv/webm/m4v 等）")
 
         with self.lock:
-            existing = {os.path.normcase(t.get("source_path", "")) for t in self.templates}
+            existing = {os.path.normcase(t.get("source_path", "")) for t in self.templates
+                        if not self._trash.get("template:" + t["id"], {}).get("purged")}
             added = []
             skipped = 0
             for f in files:
@@ -741,9 +1121,11 @@ class WorkshopService:
         return {"added": len(added), "skipped": skipped, "scanned": len(files), "added_ids": added_ids,
                 "queued": len(queue_ids), "note": note}
 
-    def register_uploaded_template(self, stored_path: Path, original_name: str) -> dict:
+    def register_uploaded_template(self, stored_path: Path, original_name: str, *, managed_upload: bool = False) -> dict:
         with self.lock:
             rec = self._register_template_path(stored_path, name=Path(original_name).stem or "未命名模板", prepare_now=False)
+            if managed_upload and self._is_managed_leaf(stored_path, self.uploads_dir, "t", VIDEO_EXTS):
+                rec["owned_upload_path"] = str(stored_path.absolute())
             self._save_templates()
         return rec
 
@@ -889,7 +1271,7 @@ class WorkshopService:
         return f"{base} {i}"
 
     def add_background_file(self, src: Path, *, name: str | None = None, copy_into_store: bool = True,
-                            builtin: bool = False) -> dict:
+                            builtin: bool = False, managed_upload: bool = False) -> dict:
         ext = src.suffix.lower()
         if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
             raise HTTPException(400, f"不支持的背景文件格式：{src.name}")
@@ -914,6 +1296,8 @@ class WorkshopService:
                 "kind": kind, "thumb": f"backgrounds/thumbs/{bid}.jpg", "builtin": bool(builtin),
                 "created_at": _now(),
             }
+            if managed_upload and self._is_managed_leaf(stored, self.bg_files, "b", IMAGE_EXTS | VIDEO_EXTS):
+                rec["owned_upload_path"] = str(stored.absolute())
             self.backgrounds.append(rec)
             self._save_backgrounds()
             return copy.deepcopy(rec)
@@ -941,8 +1325,8 @@ class WorkshopService:
                 continue
         return {"added": len(added), "items": added}
 
-    def add_uploaded_background(self, stored_path: Path, original_name: str) -> dict:
-        return self.add_background_file(stored_path, name=Path(original_name).stem, copy_into_store=False)
+    def add_uploaded_background(self, stored_path: Path, original_name: str, *, managed_upload: bool = False) -> dict:
+        return self.add_background_file(stored_path, name=Path(original_name).stem, copy_into_store=False, managed_upload=managed_upload)
 
     def delete_background(self, bid: str) -> dict:
         return self._legacy_trash("background", bid)
@@ -1330,6 +1714,9 @@ class WorkshopService:
     def _visible_job(self, job: dict) -> dict:
         out = copy.deepcopy(job)
         out["items"] = [it for it in out.get("items", []) if not self._hidden("output", job["id"], it.get("idx"))]
+        out["total"] = len(out["items"])
+        for status in ("done", "failed", "running", "pending"):
+            out[status] = sum(it.get("status") == status for it in out["items"])
         return out
 
     def jobs_view(self, limit: int = 30) -> list[dict]:
@@ -1407,6 +1794,16 @@ def reset_service_for_tests(root: Path | None = None, seed: bool | None = None) 
 
 
 # ---------------------------------------------------------------------- routes
+@router.post("/trash/purge-preview", dependencies=[Depends(_desktop_only)])
+def workshop_purge_preview(req: PurgePreviewReq):
+    return service.purge_preview([item.model_dump(exclude_none=True) for item in req.items],all=req.all)
+
+
+@router.post("/trash/purge", dependencies=[Depends(_desktop_only)])
+def workshop_purge(req: PurgeReq):
+    return service.purge([item.model_dump(exclude_none=True) for item in req.items],req.preview_token,confirm=req.confirm)
+
+
 @router.get("/trash", dependencies=[Depends(_desktop_only)])
 def workshop_trash():
     return service.trash_view()
@@ -1503,7 +1900,7 @@ async def workshop_upload_templates(files: list[UploadFile] = File(...)):
                 dest.unlink(missing_ok=True)
                 errors.append(f"{f.filename}: 文件为空")
                 continue
-            rec = service.register_uploaded_template(dest, f.filename or dest.name)
+            rec = service.register_uploaded_template(dest, f.filename or dest.name, managed_upload=True)
             added.append(rec["id"])
             try:
                 service.enqueue_prepare(rec["id"])
@@ -1584,7 +1981,7 @@ async def workshop_upload_backgrounds(files: list[UploadFile] = File(...)):
                 dest.unlink(missing_ok=True)
                 errors.append(f"{f.filename}: 文件为空")
                 continue
-            rec = service.add_uploaded_background(dest, f.filename or dest.name)
+            rec = service.add_uploaded_background(dest, f.filename or dest.name, managed_upload=True)
             added.append(rec)
         except Exception as e:
             errors.append(f"{f.filename}: {e}")

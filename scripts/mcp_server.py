@@ -14,7 +14,7 @@ import re
 import stat
 import sys
 
-VERSION="0.3.4"
+VERSION="0.3.5"
 MODERN="2026-07-28"
 LEGACY=("2025-11-25","2025-06-18","2025-03-26","2024-11-05")
 VERSIONS=(MODERN,*LEGACY)

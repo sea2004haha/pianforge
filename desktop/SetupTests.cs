@@ -116,11 +116,11 @@ internal static class SetupTests {
             File.Delete(Path.Combine(cleanInstall,"app","other.py"));
             File.WriteAllLines(manifestFile,new[]{expectedManifest["app/server.py"]+"\tapp/server.py",expectedManifest["app/server.py"]+"\tapp/server.py"});
             True(!SetupCore.InstalledPayloadMatches(cleanInstall,expectedManifest),"duplicate or incomplete manifest cannot falsely skip");
-            True(SetupCore.ReleaseVersion == "0.3.4", "release version 0.3.4");
+            True(SetupCore.ReleaseVersion == "0.3.5", "release version 0.3.5");
             True(SetupCore.ValidateEntry("app/engine/composite.py") == "app/engine/composite.py", "vectorized composite module allowed");
             var complete=new System.Collections.Generic.List<string>{"app/PianForge.exe","app/server.py","app/pianforge_env.py","app/requirements.txt","app/static/index.html","app/scripts/desktop_prepare.py","app/scripts/ocr_resources.py","app/licenses/INSTALLATION.md","app/WebView2Loader.dll","app/Microsoft.Web.WebView2.WinForms.dll","app/Microsoft.Web.WebView2.Core.dll","app/engine/composite.py","app/engine/workshop_paths.py","app/engine/output_export.py","app/engine/mcp_api.py","app/scripts/mcp_server.py","app/licenses/OCR-models-LICENSE.txt","app/licenses/OCR-models-NOTICE.md"};
             SetupCore.RequirePayloadFiles(complete);
-            True(true, "complete v0.3.4 payload accepted");
+            True(true, "complete v0.3.5 payload accepted");
             True(SetupCore.ValidateEntry("app/engine/workshop_paths.py")=="app/engine/workshop_paths.py","workshop path module allowed");
             True(SetupCore.ValidateEntry("app/engine/output_export.py")=="app/engine/output_export.py","output export module allowed");
             complete.Remove("app/engine/workshop_paths.py");

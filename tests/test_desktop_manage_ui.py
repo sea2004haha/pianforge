@@ -131,3 +131,81 @@ def test_mcp_default_off_optin_copy_and_disable(browser):
         assert page.locator('[data-ws-tab="trash"]').is_hidden()
         assert page.locator('[data-ws-tab="mcp"]').is_hidden()
     finally: ctx.close()
+
+def purge_fixture(browser,active=False):
+    ctx,page,state=manage_fixture(browser,active=active)
+    state["trash"]=[
+        {"kind":"template","id":"t1","name":"模板甲","deleted_at":1700000000},
+        {"kind":"output","job_id":"j_example","idx":0,"name":"成片甲","deleted_at":1700000001}
+    ]
+    state["purge_previews"]=[]
+    state["purge_calls"]=[]
+    def answer(r,data):
+        r.fulfill(status=200,content_type="application/json",body=json.dumps(data,ensure_ascii=False))
+    def clean(it):
+        return {"kind":it["kind"],"job_id":it["job_id"],"idx":it["idx"]} if it["kind"]=="output" else {"kind":it["kind"],"id":it["id"]}
+    def preview(r):
+        payload=r.request.post_data_json
+        state["purge_previews"].append(payload)
+        refs=[clean(it) for it in state["trash"]] if payload.get("all") else payload["items"]
+        answer(r,{"items":refs,"count":len(refs),"estimated_bytes":2048,"protected":1,
+                  "retained":[{"kind":"template","id":"t1","reason":"外置源文件保护","path":"E:/原始视频.mp4"}],
+                  "preview_token":"preview-exact-1"})
+    def purge(r):
+        payload=r.request.post_data_json
+        state["purge_calls"].append(payload)
+        assert payload.get("confirm") is True
+        removed=[it for it in payload["items"] if it["kind"]=="template"]
+        failed=[{**it,"message":"成片文件暂时被占用"} for it in payload["items"] if it["kind"]!="template"]
+        state["trash"]=[it for it in state["trash"] if clean(it) not in removed]
+        answer(r,{"removed":removed,"failed":failed,"released_bytes":1024,"space_freed_bytes":1024,
+                  "retained":[{"kind":"template","id":"t1","reason":"外置源文件保护","path":"E:/原始视频.mp4"}]})
+    page.route("**/api/workshop/trash/purge-preview",preview)
+    page.route("**/api/workshop/trash/purge",purge)
+    page.locator('[data-ws-tab="trash"]').click()
+    page.locator("#wsTrashList").get_by_text("模板甲",exact=False).wait_for()
+    return ctx,page,state
+
+def test_purge_single_cancel_and_selected_partial_with_exact_token(browser):
+    ctx,page,state=purge_fixture(browser)
+    try:
+        page.locator("#wsTrashList [data-action='purge-trash-one']").first.click(timeout=3000)
+        page.locator("#wsPurgePreviewSummary").get_by_text("1 条",exact=False).wait_for()
+        assert state["purge_previews"]==[{"items":[{"kind":"template","id":"t1"}],"all":False}]
+        assert not state["purge_calls"]
+        page.locator("#wsPurgeCancel").click()
+        assert not state["purge_calls"]
+        page.locator("#wsTrashSelectAll").click()
+        page.locator("#wsPurgeSelected").click()
+        page.locator("#wsPurgePreviewSummary").get_by_text("2 条",exact=False).wait_for()
+        assert "2.0 KB" in page.locator("#wsPurgePreviewSummary").inner_text()
+        assert "不可撤销" in page.locator("#wsPurgePreview").inner_text()
+        assert "外置源文件保护" in page.locator("#wsPurgePreview").inner_text()
+        assert not state["purge_calls"]
+        page.locator("#wsPurgeConfirm").click()
+        page.locator("#wsTrashActionResult").get_by_text("成片文件暂时被占用",exact=False).wait_for()
+        assert state["purge_calls"]==[{"items":[{"kind":"template","id":"t1"},{"kind":"output","job_id":"j_example","idx":0}],
+                                      "confirm":True,"preview_token":"preview-exact-1"}]
+        assert "1.0 KB" in page.locator("#wsTrashActionResult").inner_text()
+        assert page.locator("#wsTrashList input[data-trash-key]:checked").count()==1
+    finally: ctx.close()
+
+def test_purge_all_snapshot_and_generation_guard(browser):
+    ctx,page,state=purge_fixture(browser)
+    try:
+        page.locator("#wsPurgeAll").click(timeout=3000)
+        page.locator("#wsPurgePreviewSummary").get_by_text("2 条",exact=False).wait_for()
+        assert state["purge_previews"][-1].get("all") is True
+        # New trash entry appears after preview; final must not include it.
+        state["trash"].append({"kind":"background","id":"b_new","name":"后来删除的背景","deleted_at":1700000002})
+        page.locator("#wsPurgeConfirm").click()
+        page.locator("#wsTrashActionResult").get_by_text("成功 1",exact=False).wait_for()
+        assert state["purge_calls"][-1]["items"] == [{"kind":"template","id":"t1"},{"kind":"output","job_id":"j_example","idx":0}]
+        page.locator("#wsTrashList").get_by_text("后来删除的背景",exact=False).wait_for()
+    finally: ctx.close()
+    ctx,page,state=purge_fixture(browser,active=True)
+    try:
+        assert page.locator("#wsPurgeAll").is_disabled()
+        assert page.locator("#wsTrashList [data-action='purge-trash-one']").first.is_disabled()
+        assert not state["purge_previews"] and not state["purge_calls"]
+    finally: ctx.close()

@@ -20,7 +20,7 @@ using Microsoft.Win32;
 internal static class SetupCore {
     internal const string ProductId = "PianForge.Desktop.Install.v1";
     internal const string MarkerFile = ".pianforge-install";
-    internal const string ReleaseVersion = "0.3.4";
+    internal const string ReleaseVersion = "0.3.5";
     internal const string PythonUrl = "https://www.python.org/ftp/python/3.13.12/python-3.13.12-amd64.exe";
     internal const string PythonSha = "96159fcb523ae404b707186a75b4104ee23851e476a5e838e14584cf1e03f981";
     internal const string WebViewUrl = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
