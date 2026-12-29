@@ -8,6 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23140f17'/%3E%3Cpath d='M33 9c1 10-9 13-5 24 2-6 8-9 9-17 9 7 15 16 9 27-4 8-12 11-19 10-11-2-17-12-13-23 2-7 8-10 11-16 1 5 4 6 8-5z' fill='%23ff7a2f'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/style.css">
   <link rel="stylesheet" href="/static/workshop.css">
+  <link rel="stylesheet" href="/static/env.css">
 </head>
 <body>
   <!-- 图标符号库 -->
@@ -75,6 +76,10 @@
       <div class="project-list" id="projectList" aria-label="参考片列表"></div>
 
       <div class="side-foot">
+        <button class="env-entry" id="btnEnvironment" type="button" aria-haspopup="dialog" aria-controls="envModal" title="检查并安装运行组件">
+          <span class="env-entry-main"><svg class="ic"><use href="#i-shield"/></svg><span>运行组件</span></span>
+          <span class="env-badge checking" id="envBadge"><i class="env-dot"></i><span id="envBadgeText">检查中…</span></span>
+        </button>
         <div class="engine-status" id="engineStatus"><i class="dot"></i><span>正在连接本地引擎…</span></div>
         <div class="side-tech">FFmpeg · PaddleOCR · 抠图 · TTS · Whisper</div>
       </div>
@@ -84,10 +89,53 @@
     <main class="main" id="main"></main>
   </div>
 
+  <!-- 运行组件体检 / 自动安装 -->
+  <div class="env-modal hidden" id="envModal" role="dialog" aria-modal="true" aria-labelledby="envModalTitle">
+    <div class="env-backdrop" data-env-close></div>
+    <div class="env-dialog">
+      <div class="env-head">
+        <div class="env-head-main">
+          <span class="env-head-icon"><svg class="ic"><use href="#i-shield"/></svg></span>
+          <div>
+            <h2 id="envModalTitle">运行组件</h2>
+            <p>片炉自动检查 Python 组件、FFmpeg 媒体工具和本地 AI 模型；缺什么可一键补装，全部只在本机进行，不上传你的视频与素材。</p>
+          </div>
+        </div>
+        <button class="env-close" id="envCloseBtn" type="button" aria-label="关闭运行组件窗口"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="env-body">
+        <div id="envSummary"></div>
+        <div class="env-groups" id="envGroups"></div>
+      </div>
+      <div class="env-foot">
+        <div class="env-foot-row">
+          <button class="btn btn-ghost btn-sm" id="envRecheckBtn" type="button"><svg class="ic"><use href="#i-refresh"/></svg><span>重新检查</span></button>
+          <div class="env-foot-actions">
+            <button class="btn btn-primary btn-sm" id="envInstallBtn" type="button"><svg class="ic"><use href="#i-download"/></svg><span>一键安装缺失组件</span></button>
+            <button class="btn btn-ghost btn-sm" id="envCloseFootBtn" type="button">关闭</button>
+          </div>
+        </div>
+        <div class="env-note">需要网络连接：Python 包来自 pip 源（可用 <code>--index-url</code> 指定镜像），FFmpeg 静态包来自 gyan.dev，模型权重来自 Hugging Face。安装完成后软件会自动复检，无需刷新页面。</div>
+        <div class="env-job hidden" id="envJobBox" aria-live="polite">
+          <div class="env-job-head">
+            <span class="env-job-stage" id="envJobStage"></span>
+            <span class="env-job-pct" id="envJobPct">0%</span>
+          </div>
+          <div class="env-progress"><div class="env-progress-bar" id="envProgressBar"></div></div>
+          <details class="env-log-wrap" id="envLogWrap" open>
+            <summary>安装日志</summary>
+            <pre class="env-log" id="envLog"></pre>
+          </details>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toasts" class="toasts" aria-live="polite"></div>
   <div id="busyVeil" class="busy-veil hidden"><div class="busy-box"><span class="spinner"></span><div class="busy-text"><b id="busyTitle">正在处理…</b><span id="busySub"></span></div></div></div>
 
   <script src="/static/workshop.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/env.js"></script>
 </body>
 </html>

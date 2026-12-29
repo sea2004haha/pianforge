@@ -1,58 +1,68 @@
 ﻿param(
     [switch]$NoBrowser,
     [switch]$NoInstall,
-    [int]$Port = 8765
+    [switch]$NoModels,
+    [switch]$Check,
+    [switch]$InstallOnly,
+    [int]$Port = 8765,
+    [string]$IndexUrl = ""
 )
 
 # 原生命令（pip/python）可能向 stderr 写警告；PS 5.1 下不要把它们当作终止错误。
 $ErrorActionPreference = "Continue"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 Set-Location -LiteralPath $PSScriptRoot
 
+function Test-Python311([string]$Exe, [string[]]$Prefix) {
+    $args = @()
+    if ($Prefix.Count -gt 0) { $args += $Prefix }
+    $args += @("-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)")
+    & $Exe @args 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+# 1) 已有虚拟环境优先；2) 否则用 py 启动器挑选 3.11+；3) 最后尝试 PATH 里的 python。
+$py = $null
+$pyArgs = @()
 $venvPy = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 if (Test-Path -LiteralPath $venvPy) {
     $py = $venvPy
 } else {
-    $cmd = Get-Command python -ErrorAction SilentlyContinue
-    if (-not $cmd) {
-        Write-Host "未找到 Python。请先安装 Python 3.10+ 并勾选 Add to PATH，或在本目录创建 .venv。" -ForegroundColor Red
-        exit 1
-    }
-    $py = $cmd.Source
-}
-
-# 快速检查运行依赖（不触发模型加载）
-& $py -W ignore -c "import fastapi, uvicorn, numpy, cv2, PIL, paddleocr, rembg, faster_whisper, edge_tts" 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    if ($NoInstall) {
-        Write-Host ("缺少运行依赖。请先执行：" + $py + " -m pip install -r requirements.txt") -ForegroundColor Yellow
-        exit 1
-    }
-    Write-Host "首次运行：正在安装 Python 依赖（可能耗时数分钟）……" -ForegroundColor Yellow
-    & $py -m pip install -r requirements.txt
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "依赖安装失败，请检查网络和 pip 输出。" -ForegroundColor Red
-        exit 1
-    }
-}
-
-$env:PIANFORGE_PORT = "$Port"
-$url = "http://127.0.0.1:$Port/"
-
-if (-not $NoBrowser) {
-    Start-Job -ScriptBlock {
-        param($port, $url)
-        for ($i = 0; $i -lt 160; $i++) {
-            try {
-                Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/health" -UseBasicParsing -TimeoutSec 1 | Out-Null
-                Start-Process $url
+    $pyCmd = Get-Command py -ErrorAction SilentlyContinue
+    if ($pyCmd) {
+        foreach ($ver in @("3.13", "3.12", "3.11")) {
+            if (Test-Python311 $pyCmd.Source @("-$ver")) {
+                $py = $pyCmd.Source
+                $pyArgs = @("-$ver")
                 break
-            } catch {
-                Start-Sleep -Milliseconds 500
             }
         }
-    } -ArgumentList $Port, $url | Out-Null
+    }
+    if (-not $py) {
+        $cmd = Get-Command python -ErrorAction SilentlyContinue
+        if ($cmd -and (Test-Python311 $cmd.Source @())) {
+            $py = $cmd.Source
+        }
+    }
 }
 
-Write-Host "片炉 PianForge 启动中：$url" -ForegroundColor Cyan
-Write-Host "按 Ctrl+C 停止服务。首次拆解 / 配音可能需要下载或加载模型。" -ForegroundColor DarkGray
-& $py server.py
+if (-not $py) {
+    Write-Host "未找到 Python 3.11+。片炉需要 Python 3.11 或更高版本（推荐 3.12）。" -ForegroundColor Red
+    Write-Host "  · 从 https://www.python.org/downloads/ 安装 Python 3.12（勾选 Add python.exe to PATH），或运行：winget install -e --id Python.Python.3.12" -ForegroundColor Yellow
+    Write-Host "  · 如果本目录已有旧版 .venv，请删除该目录后重新运行。" -ForegroundColor Yellow
+    exit 1
+}
+
+$bootArgs = @("scripts/bootstrap.py", "--port", "$Port")
+if ($NoBrowser) { $bootArgs += "--no-browser" }
+if ($NoInstall) { $bootArgs += "--no-install" }
+if ($NoModels) { $bootArgs += "--no-models" }
+if ($Check) { $bootArgs += "--check" }
+if ($InstallOnly) { $bootArgs += "--install-only" }
+if ($IndexUrl -ne "") { $bootArgs += @("--index-url", $IndexUrl) }
+$allArgs = $pyArgs + $bootArgs
+
+Write-Host "片炉 PianForge · 检查并准备本地运行环境…" -ForegroundColor Cyan
+& $py @allArgs
+exit $LASTEXITCODE

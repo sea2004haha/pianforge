@@ -1,0 +1,17 @@
+{
+  "ok": true,
+  "errors": [],
+  "live": {
+    "badge": "全部就绪",
+    "items": 16,
+    "ready": true,
+    "groups": 4
+  },
+  "mock": {
+    "install_calls": 1,
+    "polls": 2,
+    "installed": true,
+    "badge_after": "全部就绪",
+    "job_box_classes": "env-job done"
+  }
+}

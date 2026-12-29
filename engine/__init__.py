@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import wave
 from pathlib import Path
@@ -11,8 +10,18 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-FFMPEG = os.environ.get("PIANFORGE_FFMPEG") or shutil.which("ffmpeg") or r"F:\ffmpeg\ffmpeg-8.0-full_build\bin\ffmpeg.exe"
-FFPROBE = os.environ.get("PIANFORGE_FFPROBE") or shutil.which("ffprobe") or r"F:\ffmpeg\ffmpeg-8.0-full_build\bin\ffprobe.exe"
+import pianforge_env as _penv
+
+
+def refresh_binaries() -> tuple[str, str]:
+    """Re-resolve FFmpeg/ffprobe after a runtime self-install."""
+    global FFMPEG, FFPROBE
+    FFMPEG = _penv.resolve_tool("ffmpeg") or "ffmpeg"
+    FFPROBE = _penv.resolve_tool("ffprobe") or "ffprobe"
+    return FFMPEG, FFPROBE
+
+
+FFMPEG, FFPROBE = refresh_binaries()
 
 
 def run(cmd, timeout=300, check=True):

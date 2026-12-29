@@ -2,17 +2,19 @@
 
 > 一条参考竖屏短视频，进炉拆开重炼。全程在本机处理，用浏览器操作。
 
-PianForge 提供两个工作区：
+**PianForge v0.2.0** 提供两个工作区：
 
 - **模板换背景工坊（默认打开）**：导入参考短视频得到「模板」，准备时**一次烘焙**成透明快渲层（Template Pack），之后每次换背景只做透明合成；**整帧换上任意新背景**，首帧之后新增的贴纸、文字、图片、弹窗与特效层按原片节奏迁移过去，原片里的动物、人物、静物、旧场景和旧界面**不保留**。支持批量出片、进度、成片库播放下载。
 - **拆解重炼台（原工作区，保留）**：把参考片拆成背景底图、贴纸/图片素材、文字槽位、弹出时间线与特效节奏、人声与配乐，再用新文案、新背景、新配音重排成一支全新竖屏短视频。
 
 **快速入口**
 
-- 本地界面：<http://127.0.0.1:8765/>
+- 公开仓库：<https://github.com/sea2004haha/pianforge>
+- 本地界面（启动后）：<http://127.0.0.1:8765/>
 - 工坊测试样例：[`samples/workshop/outputs/`](samples/workshop/outputs/)（6 条真实成片 + 封面 + 三联对照 + [`manifest.json`](samples/workshop/outputs/manifest.json)）
-- 机器验收记录：[`samples/workshop/verification.json`](samples/workshop/verification.json)、[`ui_verify_result.json`](samples/workshop/ui_verify_result.json)
-- 运行截图：[`samples/workshop/screenshots/`](samples/workshop/screenshots/)
+- 运行组件验收截图：[`samples/workshop/screenshots/env_01_ready.png`](samples/workshop/screenshots/env_01_ready.png)、[`env_02_missing.png`](samples/workshop/screenshots/env_02_missing.png)、[`env_03_installing.png`](samples/workshop/screenshots/env_03_installing.png)、[`env_04_installed.png`](samples/workshop/screenshots/env_04_installed.png)
+- 机器验收记录：[`samples/workshop/verification.json`](samples/workshop/verification.json)、[`ui_verify_result.json`](samples/workshop/ui_verify_result.json)、[`environment_ui_result.json`](samples/workshop/environment_ui_result.json)
+- 全部运行截图：[`samples/workshop/screenshots/`](samples/workshop/screenshots/)
 
 ---
 
@@ -42,49 +44,93 @@ PianForge 提供两个工作区：
 
 ---
 
-## 2. 运行环境与启动
+## 2. 安装与启动（含自动检查 / 自行安装）
 
-### 环境要求
+### 2.1 需要什么
 
-- Windows 10/11（一键脚本为 PowerShell/Batch；服务本身是跨平台 FastAPI 应用）。本项目实测环境：**Windows / Python 3.13.12**。
-- Python 3.10+；依赖见 [`requirements.txt`](requirements.txt)。
-- **FFmpeg / ffprobe** 在 `PATH` 中，或用 `PIANFORGE_FFMPEG`、`PIANFORGE_FFPROBE` 指向可执行文件。
-- 工坊整帧换底渲染需要 Python + OpenCV/NumPy + ONNX Runtime + FFmpeg，以及本地模型 `models/bgm_hd.onnx`（缺失时回退经典算法）；首次安装依赖、首次下载模型需要网络；原工作区 Edge TTS 配音需要网络，其余 ASR/OCR/抠图均本地推理。
+- **Windows 10/11**（推荐，一键脚本最完整；本项目实测 Windows / Python 3.13.12）。Linux/macOS 也可运行 Python 服务，见 2.3。
+- **Python 3.11 或更高**（推荐 3.12；3.10 不再支持）。启动脚本会自动寻找 `.venv`、`py -3.13 / 3.12 / 3.11` 或 PATH 中的 `python`。
+- **网络**：只在首次安装 Python 包（约 12 个固定版本）、下载 FFmpeg（约 100MB，仅 Windows 自动）和两个本地 ONNX 模型（约 233MB）时需要；装好后拆层、换背景、出片可离线运行。原工作区的 Edge TTS 配音仍需网络。
+- 现代浏览器（Chrome / Edge 等）；界面只监听本机回环地址 `127.0.0.1`。
 
-### 从 GitHub 克隆
+> 软件会检查并安装的是**运行组件**（Python 包、FFmpeg/ffprobe、两个工坊模型）；**不会自动安装 Python 本身**。没有 Python 3.11+ 时请先按脚本提示安装 Python 3.12。
+
+### 2.2 一键安装并启动（推荐）
 
 ```bash
 git clone https://github.com/sea2004haha/pianforge.git
 cd pianforge
-python -m pip install -r requirements.txt
-python scripts/fetch_models.py
-python server.py
 ```
 
-- 仓库**不包含模型权重和运行数据**。`scripts/fetch_models.py` 从 Hugging Face 下载两个 ONNX 文件并校验 SHA-256（约 233MB），详见 [`models/README.md`](models/README.md)；已有离线权重时直接放到 `models/` 即可，`python scripts/fetch_models.py --check` 可校验。
-- `data/`（模板缓存、快渲层、任务等）不入库，首次启动自动创建；`samples/` 中的参考模板、背景、成片与验收记录随仓库提供。
-- 若仓库为私有，克隆前需登录有权限的 GitHub 账号（或使用 `gh repo clone sea2004haha/pianforge`）。Windows 一键脚本在克隆后的目录里同样可用。
-
-### 一键启动（推荐）
-
-双击 `start.bat`，或在项目目录运行：
+**Windows**：双击 [`start.bat`](start.bat)，或在项目目录运行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
 ```
 
-- 优先使用 `.venv\Scripts\python.exe`，否则用 `PATH` 中的 `python`。
-- 缺少依赖会自动 `pip install -r requirements.txt`（首次可能数分钟）；已有环境可加 `-NoInstall`，`-NoBrowser` 不自动开浏览器，`-Port 9000` 换端口；就绪后自动打开 `http://127.0.0.1:8765/`，只监听本机回环地址。
-
-手动启动等价于：
+**Linux / macOS / Git Bash**：
 
 ```bash
+./start.sh
+```
+
+启动流程完全自动：
+
+1. 选择可用的 Python 3.11+；
+2. 运行 [`scripts/bootstrap.py`](scripts/bootstrap.py) 做一次运行环境体检：**12 个 Python 包 + FFmpeg + ffprobe + 2 个本地 ONNX 模型 = 16 项**；
+3. 缺什么装什么：
+   - **Python 包**：按 [`requirements.txt`](requirements.txt) 的固定版本，用 `当前 Python -m pip install` 安装（不会装到别的解释器）；
+   - **FFmpeg / ffprobe**（仅 Windows 自动）：下载 gyan.dev 的 essentials 静态包，只解压到 `data/tools/ffmpeg/bin/` 并运行 `-version` 验证；若 PATH 已有可用版本则不会重复下载；
+   - **本地模型**：从 Hugging Face 下载到 `models/`，先查大小再校验 SHA-256；若已有同名但损坏的文件，会清理旧文件后重新下载；新下载的文件若校验失败会被清理并如实报错，可在界面点「重试安装」再次下载；
+4. 必需的启动组件就绪后，在 `127.0.0.1:8765` 启动服务并自动打开浏览器；保持终端窗口开启，按 `Ctrl+C` 停止。若该端口已经有片炉在运行，启动器会直接打开现有界面。
+
+**常用参数**（PowerShell 脚本用 `-Check` 风格；`start.bat` 可直接在其后追加；`start.sh` 用 `--check` 风格）：
+
+| 用途 | PowerShell | 跨平台 Python 入口 |
+| --- | --- | --- |
+| 只体检，不安装不启动 | `.\start.ps1 -Check` | `python scripts/bootstrap.py --check` |
+| 只安装缺失组件后退出 | `.\start.ps1 -InstallOnly` | `python scripts/bootstrap.py --install-only` |
+| 先不下载本地模型就启动（约 233MB） | `.\start.ps1 -NoModels` | `python scripts/bootstrap.py --no-models` |
+| 不自动安装，缺组件则报错退出 | `.\start.ps1 -NoInstall` | `python scripts/bootstrap.py --no-install` |
+| 启动但不自动开浏览器 | `.\start.ps1 -NoBrowser` | `python scripts/bootstrap.py --no-browser` |
+| 换端口 / pip 镜像 | `.\start.ps1 -Port 9000 -IndexUrl https://pypi.tuna.tsinghua.edu.cn/simple` | `python scripts/bootstrap.py --port 9000 --index-url https://pypi.tuna.tsinghua.edu.cn/simple` |
+
+- **pip 镜像**也可用环境变量 `PIANFORGE_PIP_INDEX_URL` 设置；它只影响 pip，模型（Hugging Face）和 FFmpeg（gyan.dev）仍从原地址下载，需要对应网络可达。
+- **Linux/macOS** 的 `start.sh` 会同样检查并自动安装 Python 包与模型，但**不会自动下载 FFmpeg**（脚本会明确提示）；请先 `sudo apt install ffmpeg` / `brew install ffmpeg`，确保 `ffmpeg` 与 `ffprobe` 都在 PATH 中。
+
+### 2.3 手动安装 / 完全离线准备
+
+不想用启动器时，等价的手动步骤是：
+
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate    Linux/macOS: source .venv/bin/activate
 python -m pip install -r requirements.txt
+python scripts/fetch_models.py
+# 确保 ffmpeg 与 ffprobe 在 PATH 中（或设置 PIANFORGE_FFMPEG / PIANFORGE_FFPROBE）
+python scripts/fetch_models.py --check
 python server.py
 # 浏览器访问 http://127.0.0.1:8765/
 ```
 
-### 环境变量
+- `scripts/fetch_models.py` 支持 `--check`（只校验）、`--force`（重下）、`--models-dir DIR`、`--only birefnet|bgm`；启动器里的模型安装与它使用同一套 SHA-256。
+- 离线机器可先在联网机下载 wheel 和权重，再拷贝进项目；权重直接放到 `models/` 即可。无权重时工坊会回退旧算法，但准备速度与换底干净度会下降；无 FFmpeg 则无法出片，启动自检会明确标出。
+- 仓库**不包含模型权重和运行数据**。`models/README.md` 记录来源、大小与校验值；`data/`（模板缓存、快渲层、任务、自动下载的工具）不入库，首次启动自动创建。`samples/` 中的参考模板、背景、成片与验收记录随仓库提供。
+
+### 2.4 启动之后：软件自动检查，一键补装
+
+- 页面打开时会自动请求本机 `/api/environment` 重新体检。**左侧栏「运行组件」徽章**会显示 `全部就绪`、`缺 N 项`、`启动缺 N 项` 或 `安装中 N%`。
+- 只要有任何一项缺失，页面会**自动弹出「运行组件」窗口**（同一浏览器会话只自动弹一次）；之后随时点左侧「运行组件」打开。窗口按 4 组列出 16 项状态、版本与检查时间：
+  1. **核心服务**（6）：FastAPI、Uvicorn、python-multipart、NumPy、OpenCV、Pillow；
+  2. **媒体工具**（2）：FFmpeg、ffprobe；
+  3. **拆层与重炼组件**（6）：PaddlePaddle、PaddleOCR、rembg、ONNX Runtime、faster-whisper、Edge TTS；
+  4. **本地 AI 模型**（2）：BiRefNet-Lite、BackgroundMattingV2-HD。
+- 点 **「一键安装缺失组件（N）」**：服务端启动一个后台安装任务（同一时刻只跑一个），按「Python 包 → 媒体工具 → 模型」顺序处理；界面实时显示阶段、百分比和命令日志，**无需刷新页面**，完成后自动复检并更新徽章。按钮上数量 N 只统计可自动安装的缺失项；若某项不可自动安装（如 Linux/macOS 的 FFmpeg），会标「需手动安装」并给出提示。
+- **重新检查**：安装或手动处理后点「重新检查」即时刷新状态；若服务端还有进行中的安装任务，会继续显示其进度。
+- 启动时若用了 `--no-models` 或缺少可选 AI 组件，界面仍可先打开，之后在「运行组件」里点一键安装即可。
+- **边界**：自动安装只解决「软件依赖」，不包含 Python 解释器、操作系统级权限或代理配置；Linux/macOS 的 FFmpeg 与系统库需包管理器处理；网络不通、磁盘空间不足或版本轮子不可用时会如实报错并在日志中保留原因，不会把失败标成成功。
+
+### 2.5 环境变量
 
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
@@ -95,7 +141,10 @@ python server.py
 | `PIANFORGE_OCR_MAX_FRAMES` | `16` | 每条参考片最多 OCR 采样帧数 |
 | `HF_HUB_OFFLINE` | `1`（程序默认） | 本地模型缓存优先；新机器首次下载原工作区模型时设为 `0` |
 | `PIANFORGE_WORKSHOP` | `./data/workshop` | 工坊数据目录（模板缓存、背景索引、任务、成片） |
-| `PIANFORGE_MODELS` | `./models` | 工坊模型目录：模板分析 `birefnet_lite.onnx`，换背景抠像 `bgm_hd.onnx` |
+| `PIANFORGE_MODELS` | `./models` | 模型目录：模板分析 `birefnet_lite.onnx`，换背景抠像 `bgm_hd.onnx` |
+| `PIANFORGE_TOOLS` | `./data/tools` | 启动器自动下载的 FFmpeg 存放目录（Windows 自动安装用） |
+| `PIANFORGE_PIP_INDEX_URL` | 空 | 自动安装 Python 包时传给 pip 的 `--index-url` 镜像地址 |
+| `PIANFORGE_NO_BROWSER` | 空 | 设为 `1`/`true`/`yes` 时启动器不自动打开浏览器（不改变 `--no-browser` 逻辑） |
 | `PIANFORGE_MATTE_BACKEND` | `auto` | 模板分析抠图后端：优先 BiRefNet，失败回退 `u2net` |
 | `PIANFORGE_PACK_BAKE` | `1` | 模板准备完成后是否顺手烘焙预制快渲层；设 `0` 跳过（准备更快，但生成时用实时 BGM 逐帧抠像） |
 | `PIANFORGE_BGM_THREADS` | `4` | 单次 ONNX Runtime CPU 推理线程数（烘焙/实时渲染，回退读取 `PIANFORGE_ORT_THREADS`）；多任务并发时可降到 2–4 |
@@ -103,27 +152,31 @@ python server.py
 | `PIANFORGE_PREP_CONCURRENCY` | `2` | 同时准备模板的子进程数（1–4） |
 | `PIANFORGE_MAX_BATCH_ITEMS` | `120` | 单次批量笛卡尔积上限（1–600） |
 
-### 模型与缓存说明
+### 2.6 模型与缓存说明
 
-- 仓库不直接分发模型权重。运行 `python scripts/fetch_models.py` 下载到 `models/` 并校验 SHA-256；下载来源、大小与校验值见 [`models/README.md`](models/README.md)。
-- 工坊的 BiRefNet 权重 `models/birefnet_lite.onnx`（约 224MB）**只用于模板准备阶段的主体轮廓分析与蒙版预览，换背景渲染不加载它。** 缺失时模板准备回退 `rembg` 的 `u2net` 缓存（新机器首次会联网下载）。
-- 工坊换背景的抠像权重 `models/bgm_hd.onnx`（约 19MB，固定 720×1080 输入）用于快渲层烘焙与实时抠像。来源：[onnx-community/BackgroundMattingV2-hd](https://huggingface.co/onnx-community/BackgroundMattingV2-hd)（ONNX 导出；原项目 [PeterL1n/BackgroundMattingV2](https://github.com/PeterL1n/BackgroundMattingV2) 为 MIT 许可，HF 模型卡未单独标注许可，再分发前请自行核对权重条款）。缺少该文件时 `matting_mode=classic_fallback`，渲染仍可继续但复杂拼贴/光效的干净度会回到旧版水平。
+- 仓库不直接分发模型权重。运行 `python scripts/fetch_models.py` 或直接交给启动器自动下载到 `models/` 并校验 SHA-256；下载来源、大小与校验值见 [`models/README.md`](models/README.md)。
+- 工坊的 BiRefNet 权重 `models/birefnet_lite.onnx`（224,005,088 字节，约 214MiB）**只用于模板准备阶段的主体轮廓分析与蒙版预览，换背景渲染不加载它。** 缺失时模板准备回退 `rembg` 的 `u2net` 缓存（新机器首次使用该回退时会联网下载）。
+- 工坊换背景的抠像权重 `models/bgm_hd.onnx`（20,007,646 字节，约 19MiB，固定 720×1080 输入）用于快渲层烘焙与实时抠像。来源：[onnx-community/BackgroundMattingV2-hd](https://huggingface.co/onnx-community/BackgroundMattingV2-hd)（ONNX 导出；原项目 [PeterL1n/BackgroundMattingV2](https://github.com/PeterL1n/BackgroundMattingV2) 为 MIT 许可，HF 模型卡未单独标注许可，再分发前请自行核对权重条款）。缺少该文件时 `matting_mode=classic_fallback`，渲染仍可继续但复杂拼贴/光效的干净度会回到旧版水平。
 - 预制快渲层使用 FFmpeg 内置的 FFV1 无损编码（`bgra`），不需要额外模型或 Python 包；它只是把模板的透明叠加层缓存到磁盘。模板重新准备会覆盖旧 pack；更换模型/算法后可对所有模板批量重烘：`python scripts/bake_workshop_packs.py --force`。
-- 原工作区首次使用需要 faster-whisper 语音模型、PaddleOCR 检测/识别模型、`rembg` u2netp 与本地中文字体；缓存位置随各库默认（如 HuggingFace / PaddleOCR 用户缓存），换机时保留缓存即可离线运行。
+- 原工作区的 faster-whisper 语音模型、PaddleOCR 模型缓存、`rembg` 的 `u2net` 权重不包含在启动器的 2 个工坊模型内；首次使用对应的 ASR/OCR/手动抠图功能时，会按库的默认方式下载到用户缓存（需网络或保留旧缓存）。工坊正常路径只需启动器下载的两个 ONNX 权重和本地中文字体（Windows 使用微软雅黑粗体；其他系统请确保有可用中文字体）。
 - 工坊状态在 `data/workshop/`，可整目录备份。清空后重启会从 `samples/workshop/templates/` 的 6 个预置视频重新播种模板与 6 张内置背景（需要时重新准备模板；成片任务历史不会自动重建）。
 
 ---
 
 ## 3. 浏览器里怎么用
 
-### 3.1 工坊换背景（默认）
+### 3.1 运行组件
+
+打开页面看左下侧栏「运行组件」：显示 `全部就绪` 即可直接使用；有缺失会自动弹窗，点「一键安装缺失组件」并等进度走完；任何时刻可点「重新检查」。安装日志可展开查看 pip / 下载 / 校验 / 复检结果。
+
+### 3.2 工坊换背景（默认）
 
 1. 打开 <http://127.0.0.1:8765/>，默认进入「模板换背景工坊」。**模板库**里已有 6 个就绪演示模板和 6 个背景。
 2. 导入自己的参考片：粘贴本机路径后「扫描并登记」，或「上传参考视频」；登记后自动准备。准备先做首帧分析，再把整条后加层烘成透明快渲层；准备完成状态为「模板就绪」，卡片会显示「快渲就绪」（旧缓存或烘焙失败显示「实时抠像」）。可点「看模板」查看首帧参考、主体轮廓分析预览与原视频。
 3. 勾选一个或多个模板，切到 **换背景生成**，勾选/上传新背景；右侧设置背景缓推幅度（默认 3.5%）和任务名，提交生成。命中「快渲就绪」的模板只做透明合成与编码，不再逐帧抠像。
 4. 在 **成片与任务** 查看逐条进度；到下方 **成片库** 播放、下载 MP4。删除任务会同时删除对应成片。
 
-### 3.2 原版拆解重炼台
+### 3.3 原版拆解重炼台
 
 左侧素材库点击参考片项目进入；导入参考视频后后台自动拆解，右侧重炼台就绪后编辑配方并生成。界面上的「返回模板工坊」按钮可随时切回。原工作区的操作逻辑和接口保持不变。
 
@@ -147,6 +200,7 @@ python server.py
 - 逐条文件在 [`samples/workshop/outputs/`](samples/workshop/outputs/)；`example_XX_compare.jpg` 是三联对照（左：模板首帧参考 ｜ 中：新成片封面 ｜ 右：新背景素材），尺寸统一 1104×540。
 - 机器清单 [`manifest.json`](samples/workshop/outputs/manifest.json) 记录每条的 `job_id`、模板/背景来源、视频 MD5、解码后 PCM 音频源/输出 MD5、时长、字节数、耗时与渲染引擎。
 - 复现生成映射在 [`samples/workshop/render_jobs.json`](samples/workshop/render_jobs.json)；服务启动并完成这些任务后可执行 `python scripts/archive_workshop_samples.py` 重建归档。
+- **本机真实状态（v0.2.0 验收时）**：6 个就绪模板（全部带有效 pack）、6 张背景、6 条成片、`running_jobs=0`；`/api/health` 返回 `version=0.2.0`、`environment_ready=true`；`/api/environment` 返回 16/16 就绪、0 缺失，真实 `POST /api/environment/install {}` 返回 `started=false / status=done / 无需安装`。
 
 ---
 
@@ -190,14 +244,20 @@ python server.py
 
 原工作区仍是「拆解 → 改配方 → 重排渲染」两段式：`engine/analyze.py` 负责多帧 OCR、帧差事件、贴纸抠图与音轨分离并写出项目 JSON 与素材；`engine/render.py` 读取新文案、新背景、新配音与新配乐，按新口播时长重映射弹出时间线，用 FFmpeg 输出竖屏成片。界面、任务与历史输出结构保持不变，请求样例见 [`samples/inputs/recipe_request.json`](samples/inputs/recipe_request.json)。
 
+### 5.3 运行组件自检与自行安装
+
+[`pianforge_env.py`](pianforge_env.py) 只依赖 Python 标准库，因此能在第三方包都还没装时被 [`scripts/bootstrap.py`](scripts/bootstrap.py) 导入：`environment_report()` 检查 12 个包（`find_spec` + 发行版版本）、FFmpeg/ffprobe（`-version` 实测）与 2 个模型（文件大小 + 启动器/手工安装时 SHA-256），输出报告与 `launch_ready`（核心 + 媒体工具）/ `ready`（16 项全就绪）。Web 与 CLI 共用同一模块：网页安装由一个后台线程串行执行缺失项并写日志，`GET /api/environment` 每次刷新报告并带回进行中的任务，页面轮询任务状态；启动器则按同一清单安装后直接启动 `server.py`。安装器任何一项失败都会保留原因，不缺项但无法自动处理时明确记为失败，不会假报完成。
+
 ---
 
 ## 6. 目录结构
 
 ```
 pianforge/
-├─ server.py                      FastAPI 服务 + 原工作区接口 + 静态页面
-├─ start.ps1 / start.bat          一键启动
+├─ server.py                      FastAPI 服务 + 原工作区接口 + 环境接口 + 静态页面
+├─ pianforge_env.py              运行环境体检 / 自动安装核心（纯标准库：pip、FFmpeg、模型）
+├─ start.bat / start.ps1          Windows 一键启动（找 Python 3.11+ 并调用 bootstrap）
+├─ start.sh                       Linux / macOS / Git Bash 一键启动
 ├─ requirements.txt / requirements-dev.txt
 ├─ engine/
 │  ├─ template.py                 工坊核心：首帧参考、分析蒙版、背景引导抠像（BGM）、字幕回贴、经典回退
@@ -205,25 +265,30 @@ pianforge/
 │  ├─ workshop_api.py             工坊存储、模板/背景、批量任务与并发队列
 │  ├─ workshop_worker.py          单条渲染/模板准备子进程入口
 │  ├─ analyze.py / render.py / tts.py  原工作区拆解、重排与配音
-├─ static/                        前端（index.html / app.js / workshop.js / 样式）
+├─ static/                        前端（index.html / app.js / workshop.js / env.js / env.css / 样式）
 ├─ scripts/
-│  ├─ archive_workshop_samples.py  把真实任务结果归档为测试样例与 manifest
-│  ├─ refresh_verification.py      复验 6 条成片、实时服务与浏览器记录，重写 verification.json
-│  ├─ bake_workshop_packs.py       批量/强制烘焙所有就绪模板的快渲层（并发、可跳过有效 pack）
-│  └─ fetch_models.py              下载并校验本地 ONNX 模型权重（不入库）
-├─ models/README.md                模型来源、SHA-256 与获取说明（权重文件不入库）
+│  ├─ bootstrap.py                启动前体检 + 缺什么装什么 + 拉起本地服务
+│  ├─ archive_workshop_samples.py 把真实任务结果归档为测试样例与 manifest
+│  ├─ refresh_verification.py     复验 6 条成片、实时服务与浏览器记录，重写 verification.json
+│  ├─ bake_workshop_packs.py      批量/强制烘焙所有就绪模板的快渲层（并发、可跳过有效 pack）
+│  └─ fetch_models.py             下载并校验本地 ONNX 模型权重（不入库）
+├─ models/README.md               模型来源、SHA-256 与获取说明（权重文件不入库）
 ├─ samples/
 │  ├─ workshop/templates/         6 个预置参考模板视频
 │  ├─ backgrounds/                6 张内置背景与总览图
 │  ├─ workshop/outputs/           6 条真实成片 + 封面 + 三联对照 + manifest.json
 │  ├─ workshop/render_jobs.json   归档样例对应的真实任务映射
 │  ├─ workshop/verification.json  结构化验收记录
+│  ├─ workshop/environment_ui_result.json  运行组件自动安装验收记录
+│  ├─ workshop/screenshots/       工坊 01–04 + 环境自检 env_01–04 + 对照图
 │  └─ inputs/                     原工作区样例输入与配方
-├─ tests/                         25 个 pytest（test_core.py 11 + test_workshop.py 12 + test_template_pack.py 2）
+├─ tests/                         37 个 pytest（test_core 11 + test_workshop 12 + test_template_pack 2 + test_environment 12）
 │  ├─ e2e_workshop_ui.py          工坊浏览器只读验收（截图、交互、真实播放、下载）
+│  ├─ e2e_environment_ui.py       运行组件体检 / 自动安装的浏览器验收（真实 + 路由模拟缺失）
 │  └─ e2e_ui.py                   原工作区浏览器上传-重排验收
 └─ data/
    ├─ workshop/                   工坊状态（templates.json / backgrounds.json / jobs.json / 任务目录；模板目录下 pack/ 为快渲缓存）
+   ├─ tools/                      Windows 自动安装的 FFmpeg（ffmpeg/bin/）
    └─ projects/                   原工作区项目数据
 ```
 
@@ -232,6 +297,23 @@ pianforge/
 ## 7. 本地 HTTP API 速查
 
 默认 `http://127.0.0.1:8765`。工坊接口统一前缀 `/api/workshop`，静态媒体 `/workshop_media/...`；原工作区静态媒体 `/media/...`。
+
+**运行环境 / 自动安装**
+
+| 方法 & 路径 | 说明 |
+| --- | --- |
+| `GET /api/environment` | 实时体检报告：`ready`、`launch_ready`、`summary`（16 项 / 缺失数）、`python`、`groups[].items[]`（`id`、`kind`、`ok`、`version`、`path`、`installable`、`error`），以及 `active_job`（进行中任务或 `null`） |
+| `POST /api/environment/install` | 开始安装缺失组件；body 可省略、`{}`（安装全部缺失且可自动安装项）或 `{"targets":["pkg:rembg","model:bgm"]}`。返回 `{"job": {...}, "started": bool}`；同一时刻只有一个安装任务，重复提交会返回当前任务 |
+| `GET /api/environment/jobs/{job_id}` | 取安装任务 `{"job": {id, status, stage, pct, logs, error, ...}}`；`status` 为 `queued|running|done|failed`；不存在返回 404 |
+| `GET /api/health` | 服务健康检查：`version`（`0.2.0`）、`environment_ready`、FFmpeg 路径、可用音色数等 |
+
+```bash
+# 体检
+curl http://127.0.0.1:8765/api/environment
+# 启动自动安装（返回 job.id，然后轮询）
+curl -X POST http://127.0.0.1:8765/api/environment/install -H "Content-Type: application/json" -d "{}"
+curl http://127.0.0.1:8765/api/environment/jobs/<job_id>
+```
 
 **工坊主要接口**
 
@@ -280,21 +362,28 @@ while True:
 
 ```powershell
 python -m pytest -q
+python tests/e2e_environment_ui.py --base http://127.0.0.1:8765 --out tests/e2e_shots
 python tests/e2e_workshop_ui.py --base http://127.0.0.1:8765 --out tests/e2e_shots
 python tests/e2e_ui.py
 ```
 
-本次实测结果（2026-12-29，Windows / Python 3.13.12）：
+本次实测结果（2026-12-29，Windows / Python 3.13.12，v0.2.0）：
 
-- **pytest**：`25 passed, 1 warning in 6.29s`（`test_core.py` 11 + `test_workshop.py` 12 + `test_template_pack.py` 2；唯一 warning 为第三方 Starlette 的 `python_multipart` 弃用提示）。新增的 [`tests/test_template_pack.py`](tests/test_template_pack.py) 断言快渲输出与实时 BGM 渲染逐帧平均绝对差 ≤1/255、源/成片 PCM 音频 MD5 一致。
-- **工坊真实浏览器验收**：6 张模板卡（页面显示「模板就绪」「快渲就绪」）、6 张背景卡、6 张成片卡（6/6 均显示「预制快渲」徽章）；6 个「下载成片」链接均 HTTP 200 且字节数与归档一致；第一条视频（现为 9.799s 的狗狗大特写）被点击后真实播放（`readyState=4`、`currentTime=0.530s`、`paused=false`、`720×1080`、9.799s、无错误）；模板选择、背景选择与生成按钮摘要正常；旧拆解重炼台入口可进入；控制台无报错。四张当前界面截图在 [`samples/workshop/screenshots/`](samples/workshop/screenshots/)。测试脚本不会启动第二个服务，重跑前服务需已在对应 `--base` 上运行。
+- **pytest**：`37 passed, 1 warning in 23.00s`（`test_core.py` 11 + `test_workshop.py` 12 + `test_template_pack.py` 2 + `test_environment.py` 12；唯一 warning 为第三方 Starlette 的 `python_multipart` 弃用提示）。`test_template_pack.py` 断言快渲输出与实时 BGM 渲染逐帧平均绝对差 ≤1/255、源/成片 PCM 音频 MD5 一致；`test_environment.py` 覆盖固定版本清单、16 项体检、FFmpeg 查找优先级、模型 SHA-256 校验与损坏重下、FFmpeg 包只解压 bin、安装任务串行/刷新/失败、环境 API，以及启动器 `--check` / `--no-install` / `--install-only` 退出码与端口校验。
+- **运行组件浏览器验收**（`tests/e2e_environment_ui.py`，输出归档在 [`environment_ui_result.json`](samples/workshop/environment_ui_result.json) 与 `env_01`–`env_04` 截图）：
+  - 对真实 `8765` 服务：页面侧栏徽章为「全部就绪」，弹窗列出 4 组 16 项、安装按钮禁用，Esc 可关闭；
+  - 对浏览器路由拦截的模拟缺失场景（`pkg:rembg` 与 `model:bgm` 标为缺失，14/16）：刷新后自动弹出「运行组件」窗口、安装按钮变为「一键安装缺失组件（2）」；点击后轮询两次从 `running` 到 `done`（按钮与进度条 100%），最终徽章「全部就绪」、16/16，日志含 `Collecting rembg` 与「复检通过」，任务框类名为 `env-job done`。结果：`ok=true`、`errors=[]`、`install_calls=1`、`polls=2`。
+  - 这部分是**真实浏览器 + 路由模拟缺失**的前端/接口联动验收；自动安装后台链路另有 12 个离线单测覆盖。本机对真实接口提交 `POST /api/environment/install {}` 时因全部就绪返回无需安装；**未在一台空白机器上从零实测整套依赖的下载耗时**。
+- **工坊真实浏览器验收**：6 张模板卡（页面显示「模板就绪」「快渲就绪」）、6 张背景卡、6 张成片卡（6/6 均显示「预制快渲」徽章）；6 个「下载成片」链接均 HTTP 200 且字节数与归档一致；第一条视频（9.799s 的狗狗大特写）被点击后真实播放（`readyState=4`、`currentTime=0.530s`、`paused=false`、`720×1080`、9.799s、无错误）；模板选择、背景选择与生成按钮摘要正常；旧拆解重炼台入口可进入；控制台无报错。四张当前界面截图在 [`samples/workshop/screenshots/`](samples/workshop/screenshots/)。测试脚本不会启动第二个服务，重跑前服务需已在对应 `--base` 上运行。
 - **旧工作台回归**：`tests/e2e_ui.py` 使用独立临时数据目录与 `8766` 端口，不触碰 `data/projects`；上传参考片 → 自动拆解 → 换新蓝底/上传配音/上传配乐/3 条新标签 + 4 个卡点音效 → 产出 `180×320 / 3.333s` 成片通过。
 - **样例复验**：`python scripts/refresh_verification.py` 返回 `all_ok: true`。6 条成片逐个 ffprobe（720×1080、30fps、H.264+AAC、帧数 247/293/247/247/247/247）、整片解码无错误、文件大小/视频 MD5 与 manifest 一致；工坊成片对原始模板做**解码后 PCM 音频 MD5** 比对（不用 `-c copy`，避免 AAC 封装 priming 差异），6/6 与源音轨一致；6/6 记录的 `matting_mode=baked_pack`、`render_engine=prebaked_rgba_composite` 且无 `matting_error`；一次性烘焙时的实时抠像模型是 `models/bgm_hd.onnx`（SHA-256 `6d6c3fbecbc330d070c3d89c7542ef476f849e7d5e7e8c914f85ba5730d744dd`），烘焙日志 `6/6 ok`；实时服务仍有 6 个带有效 pack 的就绪模板、6 张背景、6 条成片，且 `running_jobs=0`。
+- **启动器实测**：`powershell -NoProfile -ExecutionPolicy Bypass -File start.ps1 -Check` 与 `bash start.sh --check` 均成功退出并输出 16/16 就绪；`python scripts/bootstrap.py --no-browser` 在服务已在运行时正确识别并退出 0，不会重复拉起第二个服务。`start.sh` 已兼容 Git Bash 下可能遇到的不可用 `python3` 占位程序（逐个执行版本检查后再选用）。
 
 ### 8.2 机器可读记录
 
-- [`samples/workshop/verification.json`](samples/workshop/verification.json)：测试摘要、实时服务、6 条成片逐项校验（大小、视频 MD5/SHA-256、解码、帧数、源/成片音频 MD5）与浏览器验收结果。
-- [`samples/workshop/ui_verify_result.json`](samples/workshop/ui_verify_result.json)：浏览器实测原始记录（每张成片的视频状态、下载响应与截图对应文案）。
+- [`samples/workshop/verification.json`](samples/workshop/verification.json)：工坊测试摘要、实时服务、6 条成片逐项校验（大小、视频 MD5/SHA-256、解码、帧数、源/成片音频 MD5）与浏览器验收结果。
+- [`samples/workshop/ui_verify_result.json`](samples/workshop/ui_verify_result.json)：工坊浏览器实测原始记录（每张成片的视频状态、下载响应与截图对应文案）。
+- [`samples/workshop/environment_ui_result.json`](samples/workshop/environment_ui_result.json)：运行组件验收原始记录（真实就绪状态 + 模拟缺失安装流程）。
 - [`samples/workshop/screenshots/pack_compare_sheet.jpg`](samples/workshop/screenshots/pack_compare_sheet.jpg)：6 条新成片的六宫格三联对照（每行两条：模板首帧 ｜ 新成片 ｜ 新背景），供人工抽检换底质量。
 - [`samples/workshop/outputs/manifest.json`](samples/workshop/outputs/manifest.json)：归档成片清单与复现映射；每条带 `matting_mode`、`render_engine`、`render_seconds`、`pack_bake_seconds`、`frames_rendered` 与实际 `frames`。
 - [`data/workshop/templates/`](data/workshop/templates/) 下每个模板的 `pack/pack.json` 与 `pack/foreground.mkv`：可直接复核的烘焙产物（本地运行数据，不进入样例归档目录）。
@@ -310,5 +399,6 @@ python tests/e2e_ui.py
 - **清晰叠加层回贴有边界**：回贴只救「高饱和、梯度清晰、模型明显漏检」的连通组件；低饱和或半透明组件完全交给模型。它不修复原片压缩糊边，也不会重绘字形/贴纸内容；粗描边内部如果模型没漏，仍按模型 alpha 合成。
 - **不是生成式视频模型**：迁移层保留原片 2D 像素、版式、位移、缩放和弹出卡点，不重建被遮挡的底层细节，也不重绘叠加内容；新背景只做可调缓推（视频背景逐帧 cover）。模板与背景的光向/透视不一致时叠加层可能有贴纸感。
 - **没有自动连接剪映素材库**：本 MVP 未接入剪映客户端或草稿私有数据，也不具备剪映商业素材/特效的授权接口；能自动拆的只是导出成片里的可见像素。可行的「重画」工程路线是把每个剪映模板的图层另存为透明 PNG/序列帧（或在准备阶段人工校正一次蒙版/重绘），再登记为预制图层包，之后换背景走本仓库的快渲合成。该路线需要在剪映端准备素材，不是本仓库当前已经一键完成的能力。
+- **自动安装的边界**：只自动装运行依赖，不安装 Python 本身、不处理系统权限/代理/磁盘空间；Windows 可自动下载 FFmpeg，Linux/macOS 需系统包管理器；Python 包按 [`requirements.txt`](requirements.txt) 固定版本安装到当前解释器，某个平台/架构没有对应轮子时会保留失败日志；pip 镜像只作用于 pip，模型与 FFmpeg 仍走各自源站。原工作区 ASR/OCR/rembg 的额外模型缓存不在 16 项自检内，首次使用对应功能时再按库默认方式下载。安装任务在服务进程内运行，服务重启会丢失进行中的任务及其日志（已完成安装的组件不会丢），可点「重新检查」查看实际状态。
 - **模板名不等于实际主体**：演示模板名沿用最初素材标注，「水果 · 夏日元气」参考片首帧实际是带水滴的茄子；「狗狗 · 大特写」参考片原主体是草地上抱纸箱的长耳兔。成片里这些原主体已整帧换成新背景，留下的只是原片后期加的贴纸/文字/图标；引用样例时以 [manifest.json](samples/workshop/outputs/manifest.json) 与对照图为准。
 - **原工作区**：拆解来自 OCR/帧差/抠图启发式，不是逐像素无损的图层编辑器；参考片被压平、被文字贴纸遮挡的内容不可恢复；配音需网络，ASR/OCR/生成速度取决于 CPU/显卡与片长。

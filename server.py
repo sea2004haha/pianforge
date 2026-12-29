@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import threading
 import time
 import traceback
@@ -17,11 +18,13 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import engine as engine_core
 from engine import FFMPEG, probe, save_frame
 from engine.analyze import analyze_video, save_project, segment_rgba
 from engine.render import render_video, font_path
 from engine.tts import VOICES
 from engine import workshop_api
+import pianforge_env as penv
 
 BASE = Path(__file__).resolve().parent
 STATIC_DIR = BASE / "static"
@@ -35,7 +38,7 @@ JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 ANALYZE_LOCK = threading.Lock()  # OCR / ASR / 分割模型是进程级缓存，拆解任务串行执行更稳
 
-app = FastAPI(title="片炉 PianForge", version="0.1.0")
+app = FastAPI(title="片炉 PianForge", version="0.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.mount("/media", StaticFiles(directory=str(DATA_DIR)), name="media")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -145,6 +148,20 @@ def _job_progress(job_id: str):
     return cb
 
 
+def _refresh_runtime_binaries():
+    """Refresh every module that captured FFMPEG at import time (after self-install)."""
+    global FFMPEG
+    exe, _ = engine_core.refresh_binaries()
+    FFMPEG = exe
+    for modname in ("engine.analyze", "engine.render", "engine.template", "engine.template_pack"):
+        module = sys.modules.get(modname)
+        if module is not None and hasattr(module, "FFMPEG"):
+            setattr(module, "FFMPEG", exe)
+
+
+ENV_MANAGER = penv.InstallManager(refresh_callback=_refresh_runtime_binaries)
+
+
 class ImportIn(BaseModel):
     path: str
     name: str | None = None
@@ -167,6 +184,30 @@ class CopyIn(BaseModel):
     option_c: str = ""
 
 
+class EnvInstallIn(BaseModel):
+    targets: list[str] | None = None
+
+
+@app.get("/api/environment")
+def environment():
+    """Fresh runtime component report + currently running install job (if any)."""
+    return ENV_MANAGER.payload()
+
+
+@app.post("/api/environment/install")
+def environment_install(body: EnvInstallIn | None = None):
+    job, started = ENV_MANAGER.start(body.targets if body else None)
+    return {"job": job, "started": started}
+
+
+@app.get("/api/environment/jobs/{job_id}")
+def environment_job(job_id: str):
+    job = ENV_MANAGER.snapshot(job_id)
+    if job is None:
+        raise HTTPException(404, "安装任务不存在或服务已重启")
+    return {"job": job}
+
+
 @app.get("/")
 def index():
     return FileResponse(str(STATIC_DIR / "index.html"))
@@ -174,7 +215,8 @@ def index():
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "name": "片炉 PianForge", "version": "0.1.0", "ffmpeg": FFMPEG, "font": font_path(), "voices": len(VOICES)}
+    return {"ok": True, "name": "片炉 PianForge", "version": "0.2.0", "ffmpeg": FFMPEG, "font": font_path(), "voices": len(VOICES),
+            "environment_ready": ENV_MANAGER.payload()["ready"]}
 
 
 @app.get("/api/voices")
