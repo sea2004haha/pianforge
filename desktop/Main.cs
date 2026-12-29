@@ -42,7 +42,8 @@ internal sealed class MainWindow : Form
     readonly JavaScriptSerializer json = new JavaScriptSerializer();
     readonly HashSet<string> exported = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     readonly object logLock = new object();
-    string logFile, token;
+    string logFile, token, mcpToken;
+    bool mcpEnabled, mcpChanging;
     Process backend;
     KillJob job;
     Uri origin;
@@ -118,7 +119,7 @@ internal sealed class MainWindow : Form
             if(!File.Exists(config)) throw new InvalidOperationException("安装组件尚未准备好。请再次运行安装程序，选择同一安装目录进行修复。");
             string exe=File.ReadAllText(config,Encoding.UTF8).Trim('\uFEFF',' ','\r','\n','"');
             if(!File.Exists(exe)) throw new FileNotFoundException("Python运行组件不存在，请重新运行安装程序修复。");
-            int port=PickPort(); token=RandomToken(); origin=new Uri("http://127.0.0.1:"+port+"/");
+            int port=PickPort(); token=RandomToken();mcpToken=RandomToken();mcpEnabled=false; origin=new Uri("http://127.0.0.1:"+port+"/");
             http=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false});
             http.Timeout=TimeSpan.FromSeconds(180);
             http.DefaultRequestHeaders.Add("X-PianForge-Desktop",token);
@@ -128,6 +129,8 @@ internal sealed class MainWindow : Form
             pi.StandardOutputEncoding=Encoding.UTF8;pi.StandardErrorEncoding=Encoding.UTF8;
             foreach(var key in DesktopContract.AllowedReuseKeys) pi.EnvironmentVariables.Remove(key);
             foreach(var kv in DesktopContract.RuntimeEnvironment(root,port,token)) pi.EnvironmentVariables[kv.Key]=kv.Value;
+            // Independent, short-lived credential; never sent to page or copied configuration.
+            pi.EnvironmentVariables["PIANFORGE_MCP_TOKEN"]=mcpToken;
             string reusePath=Path.Combine(root,"runtime","reuse.json");
             if(File.Exists(reusePath)){
                 try {
@@ -259,7 +262,7 @@ internal sealed class MainWindow : Form
             object x;var payload=m.TryGetValue("payload",out x)?x as Dictionary<string,object>:null;
             object result; string kind=Field(payload,"kind");
             switch(action){
-                case "ping": result=new{desktop=true,storagePicker=true};break;
+                case "ping": result=new{desktop=true,storagePicker=true,mcp=true};break;
                 case "pickFiles":
                     using(var d=new OpenFileDialog{Multiselect=true,CheckFileExists=true,Title="选择本机素材",Filter=FilterFor(kind)}){
                         result=new{paths=d.ShowDialog(this)==DialogResult.OK?d.FileNames:new string[0]};
@@ -270,6 +273,11 @@ internal sealed class MainWindow : Form
                     }break;
                 case "pickStorageFolder":
                     result=PickStorageFolder(kind,Field(payload,"current"));break;
+                case "mcpStatus": result=await McpStatus();break;
+                case "mcpEnable": result=await ToggleMcp(true);break;
+                case "mcpDisable": result=await ToggleMcp(false);break;
+                case "mcpCopyConfig":
+                    Clipboard.SetText(McpSession.Configuration(root));result=new{copied=true};break;
                 case "saveOutput":
                     result=await SaveOutput(Field(payload,"url"),Field(payload,"name"));break;
                 case "revealOutput":
@@ -287,6 +295,60 @@ internal sealed class MainWindow : Form
     {
         if(!closing)try{web.CoreWebView2.PostWebMessageAsJson(json.Serialize(new{id,ok,result,error}));}catch{}
     }
+    async Task<bool> BackendMcpEnabled()
+    {
+        if(http==null||origin==null)throw new InvalidOperationException("请先启动片炉工作台。");
+        using(var response=await http.GetAsync(new Uri(origin,"/api/mcp/status"))){
+            if(!response.IsSuccessStatusCode)throw new IOException("本地MCP状态暂不可用，请稍后重试。");
+            var result=json.DeserializeObject(await response.Content.ReadAsStringAsync()) as Dictionary<string,object>;
+            return Field(result,"enabled")=="True";
+        }
+    }
+
+    async Task SetMcpEnabled(bool enable)
+    {
+        if(http==null||origin==null)throw new InvalidOperationException("请先启动片炉工作台。");
+        using(var body=new StringContent(enable?"{\"enabled\":true}":"{\"enabled\":false}",Encoding.UTF8,"application/json"))
+        using(var response=await http.PostAsync(new Uri(origin,"/api/mcp/control"),body)){
+            if(!response.IsSuccessStatusCode)throw new IOException("本地MCP授权状态未能更新，请重试。");
+            var result=json.DeserializeObject(await response.Content.ReadAsStringAsync()) as Dictionary<string,object>;
+            if((Field(result,"enabled")=="True")!=enable)throw new IOException("MCP授权状态校验失败。");
+        }
+    }
+
+    async Task<object> McpStatus()
+    {
+        bool enabled=await BackendMcpEnabled();
+        if(enabled&&!McpSession.IsCurrent(root,mcpToken)){
+            // Lost or foreign descriptor: revoke rather than imply a live authorization.
+            await SetMcpEnabled(false);enabled=false;
+        }
+        mcpEnabled=enabled;
+        return new{enabled,config=McpSession.Configuration(root)};
+    }
+
+    async Task<object> ToggleMcp(bool enable)
+    {
+        if(mcpChanging)throw new IOException("MCP授权正在更新，请稍候。");
+        if(http==null||origin==null||String.IsNullOrEmpty(mcpToken))throw new IOException("请先启动片炉工作台。");
+        mcpChanging=true;
+        try {
+            if(enable){
+                McpSession.Publish(root,origin.Port,mcpToken,Process.GetCurrentProcess().Id);
+                try{await SetMcpEnabled(true);mcpEnabled=true;}
+                catch{try{McpSession.Remove(root,mcpToken);}catch{};throw;}
+            }else{
+                try{await SetMcpEnabled(false);mcpEnabled=false;}
+                catch{
+                    try{McpSession.Remove(root,mcpToken);}catch{}
+                    throw new IOException("MCP入口已断开，但授权状态未能确认。请关闭片炉或重试停用。");
+                }
+                McpSession.Remove(root,mcpToken);
+            }
+            return new{enabled=mcpEnabled};
+        }finally{mcpChanging=false;}
+    }
+
     object PickStorageFolder(string kind,string current)
     {
         if(!DesktopContract.IsStoragePickerKind(kind))
@@ -358,7 +420,15 @@ internal sealed class MainWindow : Form
  const output=!!document.getElementById('wsChooseOutputDirGenerate')&&!!document.getElementById('wsResetOutputDirGenerate');
  document.querySelector('[data-ws-tab=outputs]')?.click();
  const batch=!!document.getElementById('wsExportSelectAll')&&!!document.getElementById('wsBatchExportBtn')&&!!document.getElementById('wsExportCancelBtn')&&!!document.getElementById('wsExportRetryBtn');
- window.__pianforgeSmoke={title:document.title,ready:!!document.getElementById('btnWorkshop'),bridge:bridge.desktop,storagePicker:bridge.storagePicker,health:response.ok&&data.ok,version:data.version,storage:storageResp.ok&&typeof storage.template_dir==='string',template,output,batch,desktopMode:document.documentElement.classList.contains('desktop-mode')};
+ const trashedOutputs=!!document.getElementById('wsTrashOutputs');
+ document.querySelector('[data-ws-tab=trash]')?.click();
+ const trash=trashedOutputs&&!!document.getElementById('wsTrashList')&&!!document.getElementById('wsRestoreSelected')&&!!document.getElementById('wsTrashTemplates')&&!!document.getElementById('wsTrashBackgrounds');
+ document.querySelector('[data-ws-tab=mcp]')?.click();
+ const mcpControls=!!document.getElementById('wsMcpEnable')&&!!document.getElementById('wsMcpDisable')&&!!document.getElementById('wsMcpCopy')&&!!document.getElementById('wsMcpConfig');
+ const mcp=await window.pianforgeDesktop.request('mcpStatus',{});
+ const entry=JSON.parse(mcp.config).mcpServers.pianforge;
+ const mcpDefault=bridge.mcp===true&&mcp.enabled===false&&typeof entry.command==='string'&&entry.args.length===2&&!('env' in entry);
+ window.__pianforgeSmoke={title:document.title,ready:!!document.getElementById('btnWorkshop'),bridge:bridge.desktop,storagePicker:bridge.storagePicker,health:response.ok&&data.ok,version:data.version,storage:storageResp.ok&&typeof storage.template_dir==='string',template,output,batch,trash,mcpControls,mcpDefault,desktopMode:document.documentElement.classList.contains('desktop-mode')};
 })().catch(e=>window.__pianforgeSmoke={error:String(e)});");
             string proof="null";
             for(int i=0;i<80;i++){
@@ -366,8 +436,24 @@ internal sealed class MainWindow : Form
                 if(proof!="null" && proof!="undefined")break;await Task.Delay(250);
             }
             var parsed=json.DeserializeObject(proof) as Dictionary<string,object>;
-            bool ok=parsed!=null && Field(parsed,"version")=="0.3.3" &&
-                new[]{"ready","bridge","health","storagePicker","storage","template","output","batch","desktopMode"}.All(key=>Field(parsed,key)=="True");
+            bool ok=parsed!=null && Field(parsed,"version")=="0.3.4" &&
+                new[]{"ready","bridge","health","storagePicker","storage","template","output","batch","trash","mcpControls","mcpDefault","desktopMode"}.All(key=>Field(parsed,key)=="True");
+            // Only the explicitly selected, dedicated integration-test installation may temporarily exercise opt-in.
+            // Normal app starts, ordinary smoke checks and production installations never enable MCP automatically.
+            bool testMcpToggle=false;
+            string smokePrefix=Path.GetFullPath(Path.Combine(root,"logs")).TrimEnd(Path.DirectorySeparatorChar)+Path.DirectorySeparatorChar;
+            if(ok && Path.GetFileName(root).IndexOf("install-test-",StringComparison.OrdinalIgnoreCase)==0 &&
+                Path.GetFullPath(smokeResult).StartsWith(smokePrefix,StringComparison.OrdinalIgnoreCase)){
+                Exception toggleError=null;
+                try{
+                    await ToggleMcp(true);
+                    testMcpToggle=await BackendMcpEnabled()&&McpSession.IsCurrent(root,mcpToken);
+                }catch(Exception ex){toggleError=ex;}
+                try{await ToggleMcp(false);}catch(Exception ex){if(toggleError==null)toggleError=ex;}
+                if(toggleError!=null)throw toggleError;
+                testMcpToggle=testMcpToggle&&!await BackendMcpEnabled()&&!McpSession.IsCurrent(root,mcpToken);
+                ok=ok&&testMcpToggle;parsed["mcpOptInAndRevoke"]=testMcpToggle;
+            }
             using(var untrusted=new HttpClient(new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false})){
                 using(var noAuth=await untrusted.GetAsync(new Uri(origin,"/api/health"))) {
                     if(noAuth.IsSuccessStatusCode)ok=false;
@@ -387,6 +473,9 @@ internal sealed class MainWindow : Form
     void StopBackend()
     {
         ready=false;
+        // Remove only this native window's descriptor. Backend shutdown revokes the token regardless.
+        try{McpSession.Remove(root,mcpToken);}catch{}
+        mcpToken=null;mcpEnabled=false;
         if(job!=null){job.Dispose();job=null;}
         if(backend!=null){
             try{if(!backend.HasExited){

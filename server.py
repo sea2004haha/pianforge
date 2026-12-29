@@ -24,7 +24,7 @@ from engine import FFMPEG, probe, save_frame
 from engine.analyze import analyze_video, save_project, segment_rgba
 from engine.render import render_video, font_path
 from engine.tts import VOICES
-from engine import workshop_api
+from engine import workshop_api, mcp_api
 import pianforge_env as penv
 
 BASE = Path(__file__).resolve().parent
@@ -39,7 +39,7 @@ JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
 ANALYZE_LOCK = threading.Lock()  # OCR / ASR / 分割模型是进程级缓存，拆解任务串行执行更稳
 
-app = FastAPI(title="片炉 PianForge", version="0.3.3")
+app = FastAPI(title="片炉 PianForge", version="0.3.4")
 if os.environ.get("PIANFORGE_DESKTOP") != "1":
     # Legacy source/browser mode is unchanged. Installed desktop is private
     # to the owning app's WebView; all resources require the ephemeral token.
@@ -55,6 +55,8 @@ async def desktop_access(request: Request, call_next):
         origin = request.headers.get("Origin")
         correct_token = bool(expected_token) and hmac.compare_digest(
             expected_token.encode("utf-8"), provided_token.encode("utf-8"))
+        if request.method == "POST" and request.url.path == "/api/mcp/tool":
+            correct_token = mcp_api.is_enabled() and mcp_api.token_matches(request)
         if (request.headers.get("Host") != expected_host or
                 (origin is not None and origin != "http://" + expected_host) or
                 request.headers.get("Sec-Fetch-Site") == "cross-site" or not correct_token):
@@ -72,6 +74,7 @@ def workshop_template_asset(tid: str, filename: str):
 
 app.mount("/workshop_media", StaticFiles(directory=str(workshop_api.WORKSHOP_DIR)), name="workshop_media")
 app.include_router(workshop_api.router)
+app.include_router(mcp_api.router)
 
 
 def _pid(): return "p_" + uuid.uuid4().hex[:8]
@@ -243,7 +246,7 @@ def index():
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "name": "片炉 PianForge", "version": "0.3.3", "ffmpeg": FFMPEG, "font": font_path(), "voices": len(VOICES),
+    return {"ok": True, "name": "片炉 PianForge", "version": "0.3.4", "ffmpeg": FFMPEG, "font": font_path(), "voices": len(VOICES),
             "environment_ready": ENV_MANAGER.payload()["ready"]}
 
 

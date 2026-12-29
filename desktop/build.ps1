@@ -1,5 +1,5 @@
 param(
-    [string]$OutputPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\PianForge-Setup-v0.3.3-final.exe'),
+    [string]$OutputPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist\PianForge-Setup-v0.3.4-final.exe'),
     [string]$WebView2Package = (Join-Path $env:USERPROFILE '.nuget\packages\microsoft.web.webview2\1.0.4314.35'),
     [string]$TestedShellPath, [string]$TestedShellSha256,
     [string]$OCRBundlePath = (Join-Path $PSScriptRoot 'obj\ocr-offline-resources')
@@ -25,12 +25,13 @@ $wvLoader=Join-Path $WebView2Package 'runtimes\win-x64\native\WebView2Loader.dll
 foreach($p in @($wvCore,$wvForms,$wvLoader,(Join-Path $WebView2Package 'LICENSE.txt'),(Join-Path $WebView2Package 'NOTICE.txt'))){if(!(Test-Path -LiteralPath $p)){throw "Cached WebView2 SDK file absent: $p"}}
 $main=Join-Path $PSScriptRoot 'Main.cs'
 $contract=Join-Path $PSScriptRoot 'DesktopContract.cs'
+$mcpSession=Join-Path $PSScriptRoot 'McpSession.cs'
 $prepare=Join-Path $project 'scripts\desktop_prepare.py'
-foreach($p in @($main,$contract,$prepare)){if(!(Test-Path -LiteralPath $p)){throw "Implementation is not ready: $p"}}
+foreach($p in @($main,$contract,$mcpSession,$prepare)){if(!(Test-Path -LiteralPath $p)){throw "Implementation is not ready: $p"}}
 $shell=Join-Path $app 'PianForge.exe'
 $icon=Join-Path $PSScriptRoot 'PianForge.ico'
 if(!(Test-Path -LiteralPath $icon)){throw 'Missing application icon'}
-& $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/win32icon:$icon" "/out:$shell" /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll "/r:$wvCore" "/r:$wvForms" $main $contract
+& $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 "/win32icon:$icon" "/out:$shell" /r:System.Net.Http.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll "/r:$wvCore" "/r:$wvForms" $main $contract $mcpSession
 if($LASTEXITCODE -ne 0){throw 'Desktop compile failed'}
 if($TestedShellPath) {
     # Release may reuse the exact prior tested shell; compilation above still proves current source builds.
@@ -74,8 +75,8 @@ foreach($file in $ocrLicenseFiles){Copy-Item -LiteralPath (Join-Path $ocrRoot $f
 foreach($f in @('server.py','pianforge_env.py','requirements.txt','README.md')){Copy-Item -LiteralPath (Join-Path $project $f) -Destination (Join-Path $app $f)}
 Copy-Item -LiteralPath (Join-Path $project 'models\README.md') -Destination (Join-Path $app 'models\README.md')
 foreach($dir in @('engine','static','scripts')){New-Item -ItemType Directory -Path (Join-Path $app $dir) -Force|Out-Null}
-foreach($f in @('__init__.py','analyze.py','composite.py','output_export.py','render.py','storage.py','template_pack.py','template.py','tts.py','workshop_api.py','workshop_paths.py','workshop_worker.py')){Copy-Item -LiteralPath (Join-Path $project "engine\$f") -Destination (Join-Path $app "engine\$f")}
-foreach($f in @('bootstrap.py','desktop_prepare.py','fetch_models.py','ocr_resources.py')){Copy-Item -LiteralPath (Join-Path $project "scripts\$f") -Destination (Join-Path $app "scripts\$f")}
+foreach($f in @('__init__.py','analyze.py','composite.py','mcp_api.py','output_export.py','render.py','storage.py','template_pack.py','template.py','tts.py','workshop_api.py','workshop_paths.py','workshop_worker.py')){Copy-Item -LiteralPath (Join-Path $project "engine\$f") -Destination (Join-Path $app "engine\$f")}
+foreach($f in @('bootstrap.py','desktop_prepare.py','fetch_models.py','mcp_server.py','ocr_resources.py')){Copy-Item -LiteralPath (Join-Path $project "scripts\$f") -Destination (Join-Path $app "scripts\$f")}
 foreach($f in @('app.js','env.css','env.js','index.html','style.css','workshop.css','workshop.js')){Copy-Item -LiteralPath (Join-Path $project "static\$f") -Destination (Join-Path $app "static\$f")}
 # Only add any newly authored desktop frontend file explicitly.
 foreach($f in @('desktop.js','desktop.css')){if(Test-Path -LiteralPath (Join-Path $project "static\$f")){Copy-Item -LiteralPath (Join-Path $project "static\$f") -Destination (Join-Path $app "static\$f")}}

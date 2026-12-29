@@ -22,12 +22,12 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from engine import imwrite_unicode, probe
 from engine.template import matte_backend_info, read_background
@@ -132,6 +132,18 @@ class StorageReq(BaseModel):
     output_dir: str | None = None
 
 
+class TrashRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["template", "background", "output", "job"]
+    id: str | None = None
+    job_id: str | None = None
+    idx: int | None = Field(default=None, gt=0, strict=True)
+
+
+class TrashReq(BaseModel):
+    items: list[TrashRef] = Field(min_length=1, max_length=600)
+
+
 class ExportItemReq(BaseModel):
     job_id: str
     idx: int = Field(gt=0)
@@ -182,6 +194,13 @@ class WorkshopService:
         self.export_manager = ExportManager()
         self._export_jobs: dict[str, set[str]] = {}
         self._load()
+        self.trash_file = self.root / "trash.json"
+        self._trash = {}
+        if self.trash_file.exists():
+            saved_trash = json.loads(self.trash_file.read_text(encoding="utf-8"))
+            if not isinstance(saved_trash, dict):
+                raise ValueError("Invalid recycle bin metadata")
+            self._trash = saved_trash
         self.gen_pool = ThreadPoolExecutor(max_workers=GEN_CONCURRENCY, thread_name_prefix="pf-gen")
         self.prep_pool = ThreadPoolExecutor(max_workers=PREP_CONCURRENCY, thread_name_prefix="pf-prep")
         self._recover_interrupted()
@@ -544,21 +563,123 @@ class WorkshopService:
         if meta.get("source_size"):
             t["size"] = meta["source_size"]
 
+    @staticmethod
+    def _trash_key(ref: dict) -> str:
+        kind = ref.get("kind")
+        if kind == "output":
+            jid, idx = ref.get("job_id"), ref.get("idx")
+            if not isinstance(jid, str) or not re.fullmatch(r"j_[0-9a-f]{8}", jid) or type(idx) is not int or idx < 1:
+                raise HTTPException(400, "成片标识无效")
+            if ref.get("id") is not None:
+                raise HTTPException(400, "成片标识格式错误")
+            return f"output:{jid}:{idx}"
+        prefixes = {"template":"t", "background":"b", "job":"j"}
+        rid = ref.get("id")
+        if (kind not in prefixes or not isinstance(rid, str)
+                or not re.fullmatch(prefixes[kind] + r"_[0-9a-f]{8}", rid)
+                or ref.get("job_id") is not None or ref.get("idx") is not None):
+            raise HTTPException(400, "回收站条目标识无效")
+        return f"{kind}:{rid}"
+
+    def _hidden(self, kind: str, rid: str, idx: int | None = None) -> bool:
+        if kind == "output":
+            return f"job:{rid}" in self._trash or f"output:{rid}:{idx}" in self._trash
+        return f"{kind}:{rid}" in self._trash
+
+    def _job_busy(self, j: dict) -> bool:
+        jid = j.get("id")
+        if j.get("status") in ("queued", "running") or any(
+            it.get("status") in ("pending", "running") or
+            it.get("export_status") in ("queued", "running") for it in j.get("items", [])
+        ) or any(jid == key[0] for key in self._gen_running):
+            return True
+        return any(jid in refs and self.export_get(eid).get("status") in ("queued", "running")
+                   for eid, refs in self._export_jobs.items())
+
+    def _trash_record(self, ref: dict, *, restore: bool) -> dict:
+        kind = ref["kind"]
+        rid = ref.get("job_id") if kind == "output" else ref.get("id")
+        records = self.templates if kind == "template" else self.backgrounds if kind == "background" else self.jobs
+        rec = next((r for r in records if r.get("id") == rid), None)
+        if rec is None:
+            raise HTTPException(404, "条目不存在")
+        if rec.get("builtin"):
+            raise HTTPException(400, "内置素材不能删除")
+        name = rec.get("name") or rec.get("title") or rid
+        if kind == "output":
+            if self._hidden("job", rid):
+                raise HTTPException(409, "请先恢复所属任务")
+            it = next((x for x in rec.get("items", []) if x.get("idx") == ref["idx"]), None)
+            if not it or it.get("status") != "done":
+                raise HTTPException(404, "只能删除已完成的成片")
+            name = it.get("download_name") or name
+        if not restore:
+            if kind in ("job", "output") and self._job_busy(rec):
+                raise HTTPException(409, "任务正在生成或导出，请完成后再删除")
+            if kind == "template" and (rid in self._prep_running or rec.get("status") in ("queued", "extracting")):
+                raise HTTPException(409, "模板正在准备中，请完成后再删除")
+            if kind in ("template", "background"):
+                field = kind + "_id"
+                if any(it.get(field) == rid and (it.get("status") in ("pending", "running")
+                           or (j.get("id"), it.get("idx")) in self._gen_running)
+                       for j in self.jobs for it in j.get("items", [])):
+                    raise HTTPException(409, "素材正在生成任务中使用，请完成后再删除")
+        clean_ref = {"kind":kind, "job_id":rid, "idx":ref["idx"]} if kind == "output" else {"kind":kind, "id":rid}
+        return dict(clean_ref, name=name, deleted_at=_now())
+
+    def trash_view(self) -> dict:
+        with self.lock:
+            items = sorted(copy.deepcopy(list(self._trash.values())), key=lambda x:x["deleted_at"], reverse=True)
+            return {"items":items, "total":len(items), "space_freed_bytes":0}
+
+    def trash_change(self, items: list[dict], *, restore: bool = False) -> dict:
+        if not items or len(items) > 600:
+            raise HTTPException(400, "请选择1至600个条目")
+        results = []
+        with self.lock:
+            # Commit each independently: failure never makes successful siblings
+            # disappear and the old in-memory state survives a failed save.
+            for ref in items:
+                clean = {k:ref[k] for k in ("kind","id","job_id","idx") if ref.get(k) is not None}
+                try:
+                    key = self._trash_key(ref)
+                    rec = self._trash_record(ref, restore=restore)
+                    updated = dict(self._trash)
+                    if restore:
+                        updated.pop(key, None)
+                    else:
+                        updated.setdefault(key, rec)
+                    if updated != self._trash:
+                        _atomic_write(self.trash_file, updated)
+                        self._trash = updated
+                    results.append(dict(clean, status="done", message="已恢复" if restore else "已移入回收站"))
+                except (HTTPException, OSError) as exc:
+                    results.append(dict(clean, status="failed", message=str(exc.detail if isinstance(exc, HTTPException) else exc),
+                                        error_code=exc.status_code if isinstance(exc, HTTPException) else 500))
+        done = sum(r["status"] == "done" for r in results)
+        return {"items":results, "done":done, "failed":len(results)-done, "space_freed_bytes":0}
+
+    def _legacy_trash(self, kind: str, rid: str) -> dict:
+        result = self.trash_change([{"kind":kind, "id":rid}])["items"][0]
+        if result["status"] != "done":
+            raise HTTPException(result.get("error_code", 400), result["message"])
+        return {"deleted":rid, "external_assets_preserved":True, "space_freed_bytes":0}
+
     def _find_template(self, tid: str) -> dict | None:
         for t in self.templates:
-            if t["id"] == tid:
+            if t["id"] == tid and not self._hidden("template", tid):
                 return t
         return None
 
     def _find_bg(self, bid: str) -> dict | None:
         for b in self.backgrounds:
-            if b["id"] == bid:
+            if b["id"] == bid and not self._hidden("background", bid):
                 return b
         return None
 
     def _find_job(self, jid: str) -> dict | None:
         for j in self.jobs:
-            if j["id"] == jid:
+            if j["id"] == jid and not self._hidden("job", jid):
                 return j
         return None
 
@@ -722,31 +843,7 @@ class WorkshopService:
                     self._prep_running.discard(tid)
 
     def delete_template(self, tid: str) -> dict:
-        with self.lock:
-            t = self._find_template(tid)
-            if not t:
-                raise HTTPException(404, "模板不存在")
-            if tid in self._prep_running:
-                raise HTTPException(409, "该模板正在准备中，请稍后再删除")
-            for j in self.jobs:
-                for it in j.get("items", []):
-                    if it.get("template_id") == tid and it.get("status") in ("pending", "running"):
-                        raise HTTPException(409, "该模板正被生成任务使用，请等待任务完成后再删除")
-            self.templates.remove(t)
-            self._save_templates()
-        preserve = True
-        try:
-            folder = self._template_asset_dir(t)
-            default = self.templates_dir.resolve() / tid
-            if (not t.get("asset_custom") and folder == default
-                    and folder.parent == self.templates_dir.resolve()):
-                # Only an app-owned default ID directory is eligible for
-                # explicit deletion; external material is NEVER removed.
-                shutil.rmtree(folder)
-                preserve = False
-        except (ValueError, OSError):
-            pass
-        return {"deleted": tid, "external_assets_preserved": preserve}
+        return self._legacy_trash("template", tid)
 
     def templates_view(self, q: str = "", status: str = "", ids: list[str] | None = None) -> list[dict]:
         with self.lock:
@@ -754,6 +851,8 @@ class WorkshopService:
             ql = (q or "").strip().lower()
             idset = set(ids) if ids else None
             for t in self.templates:
+                if self._hidden("template", t["id"]):
+                    continue
                 if idset is not None and t.get("id") not in idset:
                     continue
                 if ql and ql not in t.get("name", "").lower() and ql not in t.get("filename", "").lower():
@@ -846,25 +945,14 @@ class WorkshopService:
         return self.add_background_file(stored_path, name=Path(original_name).stem, copy_into_store=False)
 
     def delete_background(self, bid: str) -> dict:
-        with self.lock:
-            b = self._find_bg(bid)
-            if not b:
-                raise HTTPException(404, "背景不存在")
-            if b.get("builtin"):
-                raise HTTPException(400, "内置样例背景不可删除")
-            self.backgrounds.remove(b)
-            self._save_backgrounds()
-        if b.get("path", "").startswith(str(self.bg_files)):
-            try: Path(b["path"]).unlink(missing_ok=True)
-            except Exception: pass
-        try: (self.bg_thumbs / (bid + ".jpg")).unlink(missing_ok=True)
-        except Exception: pass
-        return {"deleted": bid}
+        return self._legacy_trash("background", bid)
 
     def backgrounds_view(self) -> list[dict]:
         with self.lock:
             out = []
             for b in self.backgrounds:
+                if self._hidden("background", b["id"]):
+                    continue
                 c = copy.deepcopy(b)
                 c["thumb_url"] = f"/workshop_media/{b['thumb']}" if b.get("thumb") else ""
                 c["exists"] = Path(b.get("path", "")).exists()
@@ -1168,7 +1256,7 @@ class WorkshopService:
             raise HTTPException(400, "成片任务标识无效")
         j = self._find_job(jid)
         item = next((it for it in j.get("items", []) if it.get("idx") == idx), None) if j else None
-        if not item or item.get("status") != "done":
+        if not item or item.get("status") != "done" or self._hidden("output", jid, idx):
             raise HTTPException(404, "只能导出已完成的成片")
         try:
             source = check_path_components(self.jobs_dir / jid / f"item_{idx:03}" / "output.mp4",
@@ -1224,51 +1312,46 @@ class WorkshopService:
             raise HTTPException(404, "批量导出任务不存在") from exc
 
     def export_retry(self, eid: str) -> dict:
-        try:
-            rec = self.export_get(eid)
-            self._external_dir(rec["directory"], forbid_assets=True)
-            return self.export_manager.retry(eid)
-        except (ValueError, OSError) as exc:
-            raise HTTPException(400, str(exc)) from exc
-        except RuntimeError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(404, "批量导出任务不存在") from exc
+        with self.lock:
+            try:
+                rec = self.export_get(eid)
+                for it in rec.get("items", []):
+                    if it.get("status") in ("failed", "cancelled"):
+                        self._resolve_done_output(it["job_id"], it["idx"], allow_missing=True)
+                self._external_dir(rec["directory"], forbid_assets=True)
+                return self.export_manager.retry(eid)
+            except (ValueError, OSError) as exc:
+                raise HTTPException(400, str(exc)) from exc
+            except RuntimeError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except KeyError as exc:
+                raise HTTPException(404, "导出任务不存在") from exc
+
+    def _visible_job(self, job: dict) -> dict:
+        out = copy.deepcopy(job)
+        out["items"] = [it for it in out.get("items", []) if not self._hidden("output", job["id"], it.get("idx"))]
+        return out
 
     def jobs_view(self, limit: int = 30) -> list[dict]:
         with self.lock:
-            return copy.deepcopy(self.jobs[:max(1, int(limit))])
+            return [self._visible_job(j) for j in self.jobs if not self._hidden("job", j["id"])][:max(1, int(limit))]
 
     def job_view(self, jid: str) -> dict:
         with self.lock:
             j = self._find_job(jid)
             if not j:
                 raise HTTPException(404, "任务不存在")
-            return copy.deepcopy(j)
+            return self._visible_job(j)
 
     def delete_job(self, jid: str) -> dict:
-        with self.lock:
-            j = self._find_job(jid)
-            if not j:
-                raise HTTPException(404, "任务不存在")
-            saving = any(it.get("status") == "done" and it.get("export_status") in ("queued", "running")
-                         and (jid, it.get("idx")) in self._gen_running for it in j.get("items", []))
-            if j.get("status") in ("queued", "running") or saving:
-                raise HTTPException(409, "任务仍在生成或保存中，暂不能删除")
-            for eid, refs in self._export_jobs.items():
-                if jid in refs and self.export_get(eid).get("status") in ("queued", "running"):
-                    raise HTTPException(409, "成片仍在导出中，暂不能删除")
-            self.jobs.remove(j)
-            self._save_jobs()
-        shutil.rmtree(self.jobs_dir / jid, ignore_errors=True)
-        return {"deleted": jid}
+        return self._legacy_trash("job", jid)
 
     def outputs_view(self, limit: int = 200) -> list[dict]:
         out = []
         with self.lock:
             for j in self.jobs:
                 for it in j.get("items", []):
-                    if it.get("status") == "done":
+                    if it.get("status") == "done" and not self._hidden("output", j["id"], it.get("idx")):
                         c = copy.deepcopy(it)
                         c.update({"job_id": j["id"], "job_title": j["title"], "created_at": j["created_at"],
                                   "finished_at": j.get("finished_at"), "motion": j.get("motion")})
@@ -1280,11 +1363,15 @@ class WorkshopService:
         with self.lock:
             t_by = {}
             for t in self.templates:
+                if self._hidden("template", t["id"]):
+                    continue
                 st = t.get("status", "pending")
                 t_by[st] = t_by.get(st, 0) + 1
-            jobs_count = len(self.jobs)
+            jobs_count = sum(not self._hidden("job", j["id"]) for j in self.jobs)
+            templates_count = sum(t_by.values())
+            backgrounds_count = sum(not self._hidden("background", b["id"]) for b in self.backgrounds)
             running_jobs = sum(1 for j in self.jobs if j.get("status") in ("queued", "running"))
-            outputs = sum(1 for j in self.jobs for it in j.get("items", []) if it.get("status") == "done")
+            outputs = sum(1 for j in self.jobs for it in j.get("items", []) if it.get("status") == "done" and not self._hidden("output", j["id"], it.get("idx")))
         sample_bg = []
         if SAMPLES_BG_DIR.exists():
             for f in sorted(SAMPLES_BG_DIR.glob("*.jpg")):
@@ -1292,8 +1379,8 @@ class WorkshopService:
                     sample_bg.append({"name": f.stem, "url": f"/samples/backgrounds/{f.name}"})
         return {
             "name": "片炉 PianForge · 模板换背景工坊",
-            "templates": len(self.templates), "templates_by_status": t_by,
-            "backgrounds": len(self.backgrounds), "jobs": jobs_count, "running_jobs": running_jobs, "outputs": outputs,
+            "templates": templates_count, "templates_by_status": t_by,
+            "backgrounds": backgrounds_count, "jobs": jobs_count, "running_jobs": running_jobs, "outputs": outputs,
             "gen_concurrency": GEN_CONCURRENCY, "prep_concurrency": PREP_CONCURRENCY,
             "max_batch_items": MAX_BATCH_ITEMS, "default_motion": DEFAULT_MOTION,
             "default_dataset": DEFAULT_DATASET, "model": matte_backend_info(),
@@ -1320,6 +1407,26 @@ def reset_service_for_tests(root: Path | None = None, seed: bool | None = None) 
 
 
 # ---------------------------------------------------------------------- routes
+@router.get("/trash", dependencies=[Depends(_desktop_only)])
+def workshop_trash():
+    return service.trash_view()
+
+
+@router.post("/trash", dependencies=[Depends(_desktop_only)])
+def workshop_trash_items(req: TrashReq):
+    return service.trash_change([item.model_dump(exclude_none=True) for item in req.items])
+
+
+@router.post("/trash/restore", dependencies=[Depends(_desktop_only)])
+def workshop_trash_restore(req: TrashReq):
+    return service.trash_change([item.model_dump(exclude_none=True) for item in req.items], restore=True)
+
+
+@router.delete("/jobs/{jid}/outputs/{idx}", dependencies=[Depends(_desktop_only)])
+def workshop_delete_output(jid: str, idx: int):
+    return service.trash_change([{"kind":"output", "job_id":jid, "idx":idx}])
+
+
 @router.get("/storage", dependencies=[Depends(_desktop_only)])
 def workshop_storage():
     return service.storage_view()
@@ -1415,7 +1522,7 @@ def workshop_prepare_template(tid: str):
 
 @router.post("/templates/prepare_batch")
 def workshop_prepare_batch(req: PrepareBatchReq):
-    ids = req.ids or [t["id"] for t in service.templates if t.get("status") in ("pending", "failed")]
+    ids = req.ids or [t["id"] for t in service.templates if t.get("status") in ("pending", "failed") and not service._hidden("template", t["id"])]
     queued = 0
     for tid in ids:
         t = service._find_template(tid)

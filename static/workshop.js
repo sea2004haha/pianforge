@@ -73,6 +73,17 @@
     storageBusy: false,
     storageTask: null,
     exportSelection: new Set(),
+    trashItems: [],
+    trashSelection: new Set(),
+    trashLoaded: false,
+    trashLoading: null,
+    trashBusy: false,
+    trashError: '',
+    trashResult: null,
+    mcpEnabled: null,
+    mcpConfig: '',
+    mcpBusy: false,
+    mcpError: '',
     exportJob: null,
     exportBusy: false,
     exportError: '',
@@ -225,6 +236,11 @@
       <span class="ws-tab-count" id="wsTabCountOutputs">—</span>
     </button>
   </nav>
+  <nav class="desktop-only pf-manage-nav" role="tablist" aria-label="本地库与代理管理">
+    <button class="btn btn-ghost btn-sm" data-ws-tab="trash" role="tab" aria-selected="false" type="button"><svg class="ic"><use href="#i-trash"/></svg>回收站</button>
+    <button class="btn btn-ghost btn-sm" data-ws-tab="mcp" role="tab" aria-selected="false" type="button"><svg class="ic"><use href="#i-layers"/></svg>Agent / MCP</button>
+  </nav>
+  <div id="wsTrashActionResult" class="desktop-only pf-trash-result" role="status" aria-live="polite" hidden></div>
 
   <div class="desktop-only pf-novice-guide" aria-label="初次使用操作指南">
     <div><strong>① 导入参考片</strong><span>选视频或文件夹，原视频不移动</span></div>
@@ -234,6 +250,10 @@
   <!-- ============ 1. 模板库 ============ -->
   <section class="${panelClass('templates')}" data-panel="templates" role="tabpanel">
     ${storagePanel('template','')}
+    <div class="desktop-only pf-trash-tools">
+      <span>选择模板后可批量移入回收站，不会删除源视频或释放磁盘空间。</span>
+      <button id="wsTrashTemplates" type="button" class="btn btn-ghost btn-sm pf-danger" disabled>移入回收站（所选模板）</button>
+    </div>
     <div class="ws-tools">
       <div class="ws-card ws-import-card">
         <div class="ws-card-head">
@@ -325,6 +345,10 @@
             <button id="wsBgImportPathBtn" class="btn btn-ghost btn-sm" type="button">从路径添加</button>
           </div>
           <p class="ws-hint ws-hint-block">图片背景会做轻微缓推；视频背景按模板时长取帧。支持 jpg / png / webp / mp4 / mov / webm。</p>
+          <div class="desktop-only pf-trash-tools">
+            <span>勾选背景后可移入回收站，原素材保留。</span>
+            <button id="wsTrashBackgrounds" type="button" class="btn btn-ghost btn-sm pf-danger" disabled>移入回收站（所选背景）</button>
+          </div>
           <div id="wsBgGrid" class="ws-bg-grid" role="group" aria-label="背景素材"></div>
         </div>
       </div>
@@ -373,6 +397,7 @@
         <button class="btn btn-ghost btn-sm" id="wsExportSelectAll" type="button">全选当前列表</button>
         <button class="btn btn-ghost btn-sm" id="wsExportClear" type="button">清空选择</button>
         <button class="btn btn-primary btn-sm" id="wsBatchExportBtn" type="button">导出所选成片</button>
+        <button class="btn btn-ghost btn-sm pf-danger" id="wsTrashOutputs" type="button" disabled>移入回收站（所选）</button>
       </div>
       <p class="pf-storage-hint">勾选下方成片，选择导出文件夹。同名文件会另外命名，不会覆盖已有文件；内部成片不受影响。</p>
       <div id="wsExportJob" class="pf-export-job" hidden>
@@ -390,6 +415,42 @@
     </div>
     <div id="wsOutputsEmpty" class="ws-empty hidden"></div>
     <div id="wsOutputsGrid" class="ws-out-grid"></div>
+  </section>
+
+  <section class="${panelClass('trash')} desktop-only pf-management-panel" data-panel="trash" role="tabpanel" aria-label="回收站">
+    <div class="ws-card pf-manage-card">
+      <div class="ws-card-head"><div><span class="ws-kicker">可恢复操作</span><h3>回收站 <small id="wsTrashCount"></small></h3></div>
+        <button class="btn btn-ghost btn-sm" id="wsTrashRefresh" type="button">重新读取</button></div>
+      <p class="ws-copy">移入回收站只让条目从库中隐藏，源视频、外置素材与原成片保留，不会释放磁盘空间。可以在这里恢复；本版不提供永久删除。</p>
+      <div class="pf-trash-controls">
+        <button id="wsTrashSelectAll" type="button" class="btn btn-ghost btn-sm" disabled>全选当前回收站</button>
+        <button id="wsTrashClear" type="button" class="btn btn-ghost btn-sm" disabled>清空选择</button>
+        <button id="wsRestoreSelected" type="button" class="btn btn-primary btn-sm" disabled>恢复所选（0）</button>
+      </div>
+      <div id="wsTrashError" class="pf-storage-error" role="status"></div>
+      <div id="wsTrashEmpty" class="pf-trash-empty" hidden>回收站为空。</div>
+      <div id="wsTrashList" class="pf-trash-list"></div>
+    </div>
+  </section>
+  <section class="${panelClass('mcp')} desktop-only pf-management-panel" data-panel="mcp" role="tabpanel" aria-label="Agent / MCP">
+    <div class="ws-card pf-manage-card">
+      <div class="ws-card-head"><div><span class="ws-kicker">本机代理接入 · 可选功能</span><h3>Agent / MCP</h3></div>
+        <button id="wsMcpRefresh" class="btn btn-ghost btn-sm" type="button">重新检查</button></div>
+      <div id="wsMcpStatus" class="pf-mcp-status" role="status"><span>正在检查…</span></div>
+      <p class="ws-copy">每次启动片炉默认关闭。你可以主动启用 MCP，让本机支持 MCP 的 Agent 读取素材库编号、准备模板、生成视频，以及导出到你设置的默认成片目录。不能删除素材、指定任意导出路径或获取密钥。关闭此功能或退出片炉即撤销授权。</p>
+      <div class="pf-trash-controls">
+        <button class="btn btn-primary btn-sm" type="button" id="wsMcpEnable" disabled>启用 MCP</button>
+        <button class="btn btn-ghost btn-sm pf-danger" type="button" id="wsMcpDisable" disabled>关闭 MCP</button>
+      </div>
+      <div id="wsMcpError" class="pf-storage-error" role="status"></div>
+      <div class="pf-mcp-steps">
+        <h4>如何连接你的 Agent</h4>
+        <ol><li>保持片炉打开并启用 MCP；</li><li>复制下方配置 JSON，粘贴到支持本地 MCP 的 Agent 配置中；</li><li>按该 Agent 的提示重新加载配置，就能调用片炉。按需关闭此连接。</li></ol>
+        <button id="wsMcpCopy" class="btn btn-ghost btn-sm" type="button" disabled>复制 MCP 配置</button>
+        <pre id="wsMcpConfig" class="pf-mcp-config" aria-label="MCP 配置 JSON"></pre>
+      </div>
+      <p class="pf-storage-hint">配置只包含本机程序与启动参数，不需要填写 API 密钥，也不连接外部收费服务。</p>
+    </div>
   </section>
 
   <footer class="ws-foot">
@@ -414,13 +475,16 @@
   }
 
   function setTab(tab) {
-    if (!['templates', 'generate', 'outputs'].includes(tab)) return;
+    if (!['templates', 'generate', 'outputs', 'trash', 'mcp'].includes(tab)) return;
+    if (['trash','mcp'].includes(tab) && !desktopReady()) return;
     S.tab = tab;
     syncTabUI();
     if (desktopReady() && !S.storage) loadStorage();
     const main = document.getElementById('main');
     if (main) main.scrollTop = 0;
     if (tab === 'generate') renderGenerate(true);
+    if (tab === 'trash') loadTrash(true);
+    if (tab === 'mcp') loadMcp();
     if (tab === 'outputs') { renderJobs(true); renderOutputs(true); }
     schedulePoll();
   }
@@ -551,9 +615,11 @@
     renderJobs(false);
     renderOutputs(false);
     if (S.detail) renderDetail();
+    renderTrashControls(); renderTrashFeedback();
   }
 
   function renderTop() {
+    renderTrashControls();
     const ov = S.overview || {};
     const by = ov.templates_by_status || {};
     const ready = by.ready || 0;
@@ -651,7 +717,7 @@
             : canPrep
               ? `<button class="btn btn-ghost btn-sm" data-action="prepare" data-tid="${esc(t.id)}" type="button">${ICON('scissors', 'ic-sm')}${t.status === 'failed' ? '重试准备' : '准备模板'}</button>`
               : `<button class="btn btn-ghost btn-sm" type="button" disabled><span class="spin"></span>${t.status === 'queued' ? '排队中' : '拆层中'}</button>`}
-          ${canDel ? `<button class="btn btn-ghost btn-sm btn-icon ws-icon-btn" data-action="delete-template" data-tid="${esc(t.id)}" type="button" title="删除模板" aria-label="删除模板 ${esc(t.name)}">${ICON('trash', 'ic-sm')}</button>` : ''}
+          ${canDel ? `<button class="btn btn-ghost btn-sm btn-icon ws-icon-btn" data-action="delete-template" data-tid="${esc(t.id)}" type="button" title="移入回收站" aria-label="移入回收站：模板 ${esc(t.name)}">${ICON('trash', 'ic-sm')}</button>` : ''}
         </div>
       </div>
     </article>`;
@@ -805,7 +871,7 @@
           <span class="ws-bg-check">${ICON('check', 'ic-sm')}</span>
           ${b.kind === 'video' ? '<span class="ws-bg-kind">视频</span>' : ''}
           ${missing ? '<span class="ws-bg-missing">文件丢失</span>' : ''}
-          ${!b.builtin ? `<button class="ws-bg-del" type="button" data-action="delete-bg" data-bid="${esc(b.id)}" title="删除背景" aria-label="删除背景 ${esc(b.name)}">${ICON('x', 'ic-sm')}</button>` : ''}
+          ${!b.builtin ? `<button class="ws-bg-del" type="button" data-action="delete-bg" data-bid="${esc(b.id)}" title="移入回收站" aria-label="移入回收站：背景 ${esc(b.name)}">${ICON('x', 'ic-sm')}</button>` : ''}
         </div>
         <div class="ws-bg-name" title="${esc(b.name)}">${esc(b.name)}</div>
       </article>`;
@@ -1003,7 +1069,7 @@
         </div>
         <div class="ws-job-side">
           <span class="ws-job-pct">${pct.toFixed(0)}%</span>
-          ${!active ? `<button class="btn btn-ghost btn-sm btn-icon ws-icon-btn" type="button" data-action="delete-job" data-jid="${esc(j.id)}" title="删除任务及成片" aria-label="删除任务 ${esc(j.title || '')}">${ICON('trash', 'ic-sm')}</button>` : ''}
+          ${!active ? `<button class="btn btn-ghost btn-sm btn-icon ws-icon-btn" type="button" data-action="delete-job" data-jid="${esc(j.id)}" title="任务及成片移入回收站" aria-label="删除任务 ${esc(j.title || '')}">${ICON('trash', 'ic-sm')}</button>` : ''}
         </div>
       </div>
       <div class="ws-progress ws-job-progress"><i style="width:${pct}%"></i></div>
@@ -1030,6 +1096,224 @@
 
   // ------------------------------------------------------------ desktop storage / export
   function desktopReady() { return !!window.PianforgeDesktopUI?.available(); }
+
+  // ------------------------------------------------------------ recoverable library actions
+  function trashBlocked() {
+    return S.busyGen || S.exportBusy || !!exportActive() ||
+      (S.overview?.running_jobs || 0) > 0 || S.jobs.some(j => ['queued','running'].includes(j.status)) ||
+      S.outputs.some(it => ['queued','running','pending','copying'].includes(it.export_status));
+  }
+  function trashRef(item) {
+    if (!item || !['template','background','output','job'].includes(item.kind)) return null;
+    if (item.kind === 'output') {
+      const ref = exportRef(item);
+      return ref ? {kind:'output',...ref} : null;
+    }
+    return typeof item.id === 'string' && item.id ? {kind:item.kind,id:item.id} : null;
+  }
+  function trashKey(ref) {
+    const clean = trashRef(ref);
+    return clean ? JSON.stringify(clean) : '';
+  }
+  function trashLabel(ref) {
+    if (ref.kind === 'output') {
+      return S.outputs.find(it=>it.job_id===ref.job_id && Number(it.idx)===Number(ref.idx))?.download_name ||
+        '成片 ' + ref.job_id + ' / ' + ref.idx;
+    }
+    const names = ref.kind === 'template' ? [...S.tMap.values()] : ref.kind === 'background' ? S.bgs : S.jobs;
+    return names.find(it=>it.id===ref.id)?.name || names.find(it=>it.id===ref.id)?.title || ref.id;
+  }
+  function selectedTrashRefs(kind) {
+    if (kind === 'template') return [...S.selT].map(id=>({kind,id}));
+    if (kind === 'background') return [...S.selB].map(id=>({kind,id}));
+    return S.outputs.filter(it=>S.exportSelection.has(outputKey(it))).map(it=>trashRef({kind:'output',...it})).filter(Boolean);
+  }
+  function renderTrashControls() {
+    if (!root || !desktopReady()) return;
+    const blocked = !!trashBlocked() || S.trashBusy;
+    for (const [kind,id] of [['template','wsTrashTemplates'],['background','wsTrashBackgrounds'],['output','wsTrashOutputs']]) {
+      const btn = $('#'+id);
+      if (!btn) continue;
+      const count = selectedTrashRefs(kind).length;
+      btn.disabled = blocked || !count;
+      btn.textContent = '移入回收站（所选 ' + count + '）';
+      btn.title = blocked ? '等生成、导出或当前操作结束后再试' : '保留原件，可从回收站恢复';
+    }
+    for (const btn of $$('[data-action="trash-output"]',root)) {
+      btn.disabled = blocked;
+      btn.title = blocked ? '等生成或导出结束后再试' : '可从回收站恢复，不会删除成片文件';
+    }
+    for (const btn of $$('[data-action="delete-template"],[data-action="delete-bg"],[data-action="delete-job"]',root)) {
+      btn.disabled = blocked;
+    }
+  }
+  function renderTrashFeedback() {
+    const box = $('#wsTrashActionResult');
+    if (!box) return;
+    const result = S.trashResult;
+    box.hidden = !result;
+    if (!result) return;
+    box.replaceChildren();
+    const title = document.createElement('strong');
+    title.textContent = (result.restore ? '恢复结果：' : '回收站操作结果：') +
+      '成功 ' + result.done + ' 条，失败 ' + result.failed + ' 条。未释放磁盘空间。';
+    box.append(title);
+    for (const item of (result.items || []).filter(x=>x.status==='failed')) {
+      const line = document.createElement('p');
+      line.textContent = (item.label || trashLabel(item)) + '：' + (item.message || '未成功，稍后重试');
+      box.append(line);
+    }
+    if (result.error) {
+      const line = document.createElement('p'); line.textContent = result.error; box.append(line);
+    }
+  }
+  function renderTrashSelection() {
+    if (!root) return;
+    const list = $('#wsTrashList');
+    if (!list) return;
+    const keys = new Set(S.trashItems.map(trashKey).filter(Boolean));
+    for (const key of [...S.trashSelection]) if (!keys.has(key)) S.trashSelection.delete(key);
+    for (const box of $$('input[data-trash-key]',list)) box.checked = S.trashSelection.has(box.dataset.trashKey);
+    $('#wsTrashSelectAll').disabled = S.trashBusy || !keys.size;
+    $('#wsTrashClear').disabled = S.trashBusy || !S.trashSelection.size;
+    const restore = $('#wsRestoreSelected'); restore.disabled = S.trashBusy || !S.trashSelection.size;
+    restore.textContent = '恢复所选（' + S.trashSelection.size + '）';
+    for (const button of $$('[data-action="restore-trash-one"]',list)) button.disabled = S.trashBusy;
+  }
+  function trashDate(value) {
+    if (!value) return '时间未记录';
+    const date = Number.isFinite(Number(value)) ? new Date(Number(value)*1000) : new Date(value);
+    return Number.isNaN(date.getTime()) ? '时间未记录' : date.toLocaleString('zh-CN');
+  }
+  function renderTrash() {
+    const list = $('#wsTrashList');
+    if (!list) return;
+    const kindNames={template:'模板',background:'背景',output:'成片',job:'生成任务'};
+    $('#wsTrashCount').textContent = S.trashLoaded ? '共 ' + S.trashItems.length + ' 条' : '';
+    $('#wsTrashError').textContent = S.trashError;
+    $('#wsTrashEmpty').hidden = !S.trashLoaded || !!S.trashItems.length;
+    list.innerHTML = S.trashItems.map(item => {
+      const key = trashKey(item);
+      if (!key) return '';
+      return '<article class="pf-trash-item"><label><input type="checkbox" data-trash-key="' + esc(key) + '"> ' +
+        '<strong>' + esc(item.name || trashLabel(item)) + '</strong></label><div>' +
+        esc(kindNames[item.kind] || '') + ' · ' + esc(trashDate(item.deleted_at)) + '</div>' +
+        (item.original_path ? '<div class="pf-original-path">原位置：' + esc(item.original_path) + '</div>' : '') +
+        '<button type="button" class="btn btn-ghost btn-sm" data-action="restore-trash-one" data-trash-key="' + esc(key) + '">恢复</button></article>';
+    }).join('');
+    renderTrashSelection();
+    renderTrashFeedback();
+  }
+  async function loadTrash(force = false) {
+    if (!desktopReady() || (S.trashLoaded && !force)) return;
+    if (S.trashLoading) return S.trashLoading;
+    S.trashLoading = (async () => {
+      try {
+        const data = await api('/api/workshop/trash');
+        S.trashItems = Array.isArray(data.items) ? data.items : [];
+        S.trashLoaded = true;
+        S.trashError = '';
+      } catch (err) {
+        S.trashError = '读取回收站失败：' + (err.message || String(err)) + '。请重试读取。';
+      } finally {
+        S.trashLoading = null; renderTrash();
+      }
+    })();
+    return S.trashLoading;
+  }
+  async function applyTrash(refs, restore = false) {
+    if (!desktopReady() || S.trashBusy) return;
+    const clean = [...new Map(refs.map(trashRef).filter(Boolean).map(ref=>[trashKey(ref),ref])).values()];
+    if (!clean.length) return;
+    if (!restore) {
+      if (trashBlocked()) { toast('有生成或导出任务在运行，请完成后再移入回收站。','info'); return; }
+      if (!window.confirm('将选中的 ' + clean.length + ' 条移入回收站？\n源视频、外置素材和原成片保留，可恢复，不释放磁盘空间。')) return;
+    }
+    if (S.trashLoading) await S.trashLoading;
+    if (S.trashBusy) return;
+    if (!restore && trashBlocked()) { toast('有生成或导出任务在运行，请稍后重试。','info'); return; }
+    const labels = new Map(clean.map(ref=>[trashKey(ref),restore ? S.trashItems.find(it=>trashKey(it)===trashKey(ref))?.name : trashLabel(ref)]));
+    S.trashBusy = true;
+    renderTrashControls(); renderTrashSelection();
+    try {
+      const data = await api('/api/workshop/trash' + (restore ? '/restore' : ''),{method:'POST',body:{items:clean}});
+      const items = (Array.isArray(data.items) ? data.items : []).map(it=>({...it,label:labels.get(trashKey(it))}));
+      S.trashResult = {restore,done:Number(data.done)||0,failed:Number(data.failed)||0,items};
+      for (const it of items) if (it.status==='done') {
+        if (restore) S.trashSelection.delete(trashKey(it));
+        else if (it.kind==='template') { S.selT.delete(it.id); S.tMap.delete(it.id); }
+        else if (it.kind==='background') S.selB.delete(it.id);
+        else if (it.kind==='output') S.exportSelection.delete(outputKey(it));
+      }
+      toast((restore ? '恢复' : '移入回收站') + '：成功 ' + S.trashResult.done + ' 条，失败 ' + S.trashResult.failed + ' 条',
+        S.trashResult.failed ? 'err' : 'ok',6500);
+      await loadAll();
+      if (S.tab==='trash' || S.trashLoaded) await loadTrash(true);
+    } catch (err) {
+      S.trashResult = {restore,done:0,failed:clean.length,items:[],error:'操作未完成：' + (err.message || String(err)) + '。请刷新回收站确认状态后重试。'};
+    } finally {
+      S.trashBusy = false;
+      renderTrashFeedback(); renderTrashControls(); renderTrashSelection();
+    }
+  }
+
+  // ------------------------------------------------------------ explicitly enabled local MCP
+  function safeMcpConfig(raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      const item = parsed?.mcpServers?.pianforge;
+      if (Object.keys(parsed).length !== 1 || Object.keys(parsed.mcpServers).length !== 1 ||
+          Object.keys(item).some(key=>!['command','args'].includes(key)) ||
+          typeof item.command !== 'string' || !Array.isArray(item.args) ||
+          item.args.length !== 2 || item.args[0] !== '-u' || typeof item.args[1] !== 'string' ||
+          !/mcp_server\.py$/i.test(item.args[1])) return '';
+      return JSON.stringify({mcpServers:{pianforge:{command:item.command,args:item.args}}},null,2);
+    } catch (_) { return ''; }
+  }
+  function renderMcp() {
+    const box = $('#wsMcpStatus');
+    if (!box) return;
+    box.querySelector('span').textContent = S.mcpEnabled === null ? '状态尚未读取' : (S.mcpEnabled ? '已启用 · 本机 Agent 可连接' : '未启用（默认关闭）');
+    box.classList.toggle('enabled',S.mcpEnabled===true);
+    $('#wsMcpError').textContent = S.mcpError;
+    $('#wsMcpEnable').disabled = S.mcpBusy || S.mcpEnabled !== false;
+    $('#wsMcpDisable').disabled = S.mcpBusy || S.mcpEnabled !== true;
+    $('#wsMcpCopy').disabled = S.mcpBusy || S.mcpEnabled !== true || !S.mcpConfig;
+    $('#wsMcpRefresh').disabled = S.mcpBusy;
+    $('#wsMcpConfig').textContent = S.mcpConfig || '暂未取得有效配置。请重新检查。';
+  }
+  async function readMcpStatus() {
+    const response = await window.PianforgeDesktopUI.request('mcpStatus',{});
+    if (typeof response?.enabled !== 'boolean') throw new Error('未收到有效连接状态');
+    S.mcpEnabled = response.enabled;
+    S.mcpConfig = safeMcpConfig(response.config);
+    S.mcpError = S.mcpConfig ? '' : '配置格式异常，为安全起见不显示或复制，请重新检查。';
+  }
+  async function loadMcp() {
+    if (!desktopReady() || S.mcpBusy) return;
+    S.mcpBusy = true; S.mcpError = ''; renderMcp();
+    try { await readMcpStatus(); }
+    catch (err) { S.mcpError = '无法读取桌面 MCP 状态：' + (err.message || String(err)) + '。请保持片炉打开并重试。'; }
+    finally { S.mcpBusy = false; renderMcp(); }
+  }
+  async function changeMcp(action) {
+    if (!desktopReady() || S.mcpBusy) return;
+    S.mcpBusy = true; S.mcpError = ''; renderMcp();
+    try {
+      if (action === 'mcpCopyConfig') {
+        if (!S.mcpConfig || !S.mcpEnabled) return;
+        const result = await window.PianforgeDesktopUI.request(action,{});
+        if (!result?.copied) throw new Error('未成功写入剪贴板');
+        toast('MCP 配置已复制，可粘贴到本地 Agent。','ok');
+      } else {
+        const result = await window.PianforgeDesktopUI.request(action,{});
+        if (typeof result?.enabled !== 'boolean') throw new Error('未收到明确的授权状态');
+        S.mcpEnabled = result.enabled;
+        await readMcpStatus();
+      }
+    } catch (err) { S.mcpError = 'MCP 操作未完成：' + (err.message || String(err)) + '。请检查状态后重试。'; }
+    finally { S.mcpBusy = false; renderMcp(); }
+  }
 
   function renderStorage() {
     if (!root) return;
@@ -1145,6 +1429,7 @@
     if ($('#wsExportSelectAll')) $('#wsExportSelectAll').disabled = !available;
     if ($('#wsExportClear')) $('#wsExportClear').disabled = !count;
     if ($('#wsBatchExportBtn')) $('#wsBatchExportBtn').disabled = !count || S.exportBusy || !!exportActive();
+    renderTrashControls();
   }
 
   function renderExportJob() {
@@ -1278,6 +1563,7 @@
         <div class="ws-out-tags">${matting}${audio}<span class="badge badge-muted">缓推 ${(Number(it.motion || 0) * 100).toFixed(1)}%</span>${it.audio_ok === true && it.audio_md5_out ? `<span class="ws-out-md5 mono" title="成片音频 MD5：${esc(it.audio_md5_out)}">${esc(String(it.audio_md5_out).slice(0, 8))}</span>` : ''}</div>
         <div class="ws-out-actions">
           <a class="btn btn-primary btn-sm" href="${esc(dl)}" download="${esc(it.download_name || 'pianforge.mp4')}">${ICON('download', 'ic-sm')}下载成片</a>
+          ${exportRef(it) ? '<button type="button" class="desktop-only pf-trash-single btn btn-ghost btn-sm pf-danger" data-action="trash-output" data-job-id="' + esc(it.job_id) + '" data-idx="' + esc(it.idx) + '">移入回收站</button>' : ''}
           <button class="btn btn-ghost btn-sm" type="button" data-action="reuse-output" data-tid="${esc(it.template_id)}" data-bid="${esc(it.background_id)}">${ICON('refresh', 'ic-sm')}再配一版</button>
         </div>
       </div>
@@ -1483,18 +1769,15 @@
   }
 
   async function deleteTemplate(tid) {
-    const t = S.tMap.get(tid);
-    const name = t ? t.name : tid;
-    if (!window.confirm(`删除模板「${name}」？\n只删除模板登记与拆层缓存，不会删除源视频。`)) return;
+    if (desktopReady()) return applyTrash([{kind:'template',id:tid}]);
+    if (trashBlocked()) { toast('生成或导出仍在运行，请稍后重试。','info'); return; }
+    const name = S.tMap.get(tid)?.name || tid;
+    if (!window.confirm('将模板「' + name + '」移入回收站？原视频和缓存保留，不释放空间；可用桌面应用恢复。')) return;
     try {
-      await api(`/api/workshop/templates/${encodeURIComponent(tid)}`, { method: 'DELETE' });
-      S.selT.delete(tid);
-      S.tMap.delete(tid);
-      toast('模板已删除', 'ok', 2600);
-      await loadAll();
-    } catch (e) {
-      toast('删除失败：' + (e.message || String(e)), 'err', 6500);
-    }
+      await api('/api/workshop/templates/' + encodeURIComponent(tid), {method:'DELETE'});
+      S.selT.delete(tid); S.tMap.delete(tid);
+      toast('模板已移入回收站','ok'); await loadAll();
+    } catch (e) { toast('操作失败：' + (e.message || String(e)), 'err', 6500); }
   }
 
   async function importBackgroundsPath(selectedPaths = null) {
@@ -1549,31 +1832,28 @@
   }
 
   async function deleteBackground(bid) {
-    const b = S.bgs.find((x) => x.id === bid);
+    const b = S.bgs.find(x=>x.id===bid);
     if (!b) return;
-    if (b.builtin) { toast('内置样例背景不可删除', 'info'); return; }
-    if (!window.confirm(`删除背景「${b.name}」？`)) return;
+    if (desktopReady()) return applyTrash([{kind:'background',id:bid}]);
+    if (trashBlocked()) { toast('生成或导出仍在运行，请稍后重试。','info'); return; }
+    if (b.builtin) { toast('内置样例背景不可删除','info'); return; }
+    if (!window.confirm('将背景「' + b.name + '」移入回收站？原素材保留，不释放空间；可用桌面应用恢复。')) return;
     try {
-      await api(`/api/workshop/backgrounds/${encodeURIComponent(bid)}`, { method: 'DELETE' });
+      await api('/api/workshop/backgrounds/' + encodeURIComponent(bid), {method:'DELETE'});
       S.selB.delete(bid);
-      toast('背景已删除', 'ok', 2600);
-      await loadAll();
-    } catch (e) {
-      toast('删除失败：' + (e.message || String(e)), 'err', 6500);
-    }
+      toast('背景已移入回收站','ok'); await loadAll();
+    } catch (e) { toast('操作失败：' + (e.message || String(e)), 'err', 6500); }
   }
 
   async function deleteJob(jid) {
-    const j = S.jobs.find((x) => x.id === jid);
-    const label = j && j.title ? `「${j.title}」` : '这个任务';
-    if (!window.confirm(`删除${label}及其已生成的成片？\n成片文件会从成片库与本地缓存中移除。`)) return;
+    if (desktopReady()) return applyTrash([{kind:'job',id:jid}]);
+    if (trashBlocked()) { toast('生成或导出仍在运行，请稍后重试。','info'); return; }
+    const label = S.jobs.find(x=>x.id===jid)?.title || '这个任务';
+    if (!window.confirm('将「' + label + '」及已生成成片移入回收站？文件保留、不释放空间；可用桌面应用恢复。')) return;
     try {
-      await api(`/api/workshop/jobs/${encodeURIComponent(jid)}`, { method: 'DELETE' });
-      toast('任务及成片已删除', 'ok', 2600);
-      await loadAll();
-    } catch (e) {
-      toast('删除失败：' + (e.message || String(e)), 'err', 6500);
-    }
+      await api('/api/workshop/jobs/' + encodeURIComponent(jid), {method:'DELETE'});
+      toast('任务及成片已移入回收站','ok'); await loadAll();
+    } catch (e) { toast('操作失败：' + (e.message || String(e)), 'err', 6500); }
   }
 
   async function refreshNow() {
@@ -1615,6 +1895,12 @@
       if (action === 'prepare') { prepareOne(actionEl.dataset.tid); return; }
       if (action === 'delete-template') { deleteTemplate(actionEl.dataset.tid); return; }
       if (action === 'delete-job') { deleteJob(actionEl.dataset.jid); return; }
+      if (action === 'trash-output') { applyTrash([{kind:'output',job_id:actionEl.dataset.jobId,idx:Number(actionEl.dataset.idx)}]); return; }
+      if (action === 'restore-trash-one') {
+        const item = S.trashItems.find(it=>trashKey(it)===actionEl.dataset.trashKey);
+        if (item) applyTrash([item],true);
+        return;
+      }
       if (action === 'reuse-output') { reuseOutput(actionEl.dataset.tid, actionEl.dataset.bid); return; }
       if (action === 'choose-storage') { changeStorage(actionEl.dataset.kind); return; }
       if (action === 'reset-storage') { changeStorage(actionEl.dataset.kind,true); return; }
@@ -1634,6 +1920,22 @@
       return;
     }
 
+    if (el.closest('#wsTrashTemplates')) { applyTrash(selectedTrashRefs('template')); return; }
+    if (el.closest('#wsTrashBackgrounds')) { applyTrash(selectedTrashRefs('background')); return; }
+    if (el.closest('#wsTrashOutputs')) { applyTrash(selectedTrashRefs('output')); return; }
+    if (el.closest('#wsTrashRefresh')) { loadTrash(true); return; }
+    if (el.closest('#wsTrashSelectAll')) {
+      for (const it of S.trashItems) if (trashKey(it)) S.trashSelection.add(trashKey(it));
+      renderTrashSelection(); return;
+    }
+    if (el.closest('#wsTrashClear')) { S.trashSelection.clear(); renderTrashSelection(); return; }
+    if (el.closest('#wsRestoreSelected')) {
+      applyTrash(S.trashItems.filter(it=>S.trashSelection.has(trashKey(it))),true); return;
+    }
+    if (el.closest('#wsMcpRefresh')) { loadMcp(); return; }
+    if (el.closest('#wsMcpEnable')) { changeMcp('mcpEnable'); return; }
+    if (el.closest('#wsMcpDisable')) { changeMcp('mcpDisable'); return; }
+    if (el.closest('#wsMcpCopy')) { changeMcp('mcpCopyConfig'); return; }
     if (el.closest('#wsExportSelectAll')) {
       for (const it of S.outputs) if (exportRef(it)) S.exportSelection.add(outputKey(it));
       renderExportSelection(); return;
@@ -1643,7 +1945,12 @@
     if (el.closest('#wsExportCancelBtn')) { exportCommand('cancel'); return; }
     if (el.closest('#wsExportRetryBtn')) { exportCommand('retry'); return; }
     if (el.closest('#wsExportPollRetryBtn')) { pollExport(); return; }
-    if (el.closest('#wsRefreshBtn')) { refreshNow(); loadStorage(true); pollExport(); return; }
+    if (el.closest('#wsRefreshBtn')) {
+      refreshNow(); loadStorage(true); pollExport();
+      if (S.tab==='trash') loadTrash(true);
+      if (S.tab==='mcp') loadMcp();
+      return;
+    }
     if (el.closest('#wsPickTemplateFiles')) { pickWorkshop('video', false); return; }
     if (el.closest('#wsPickTemplateFolder')) { pickWorkshop('video', true); return; }
     if (el.closest('#wsPickBgFiles')) { pickWorkshop('background', false); return; }
@@ -1689,6 +1996,11 @@
   function onChange(e) {
     const el = e.target instanceof Element ? e.target : null;
     if (!el) return;
+    if (el.matches('input[data-trash-key]')) {
+      const key = el.dataset.trashKey;
+      if (el.checked) S.trashSelection.add(key); else S.trashSelection.delete(key);
+      renderTrashSelection(); return;
+    }
     if (el.matches('input[data-export-key]')) {
       const key = el.dataset.exportKey;
       if (el.checked) S.exportSelection.add(key); else S.exportSelection.delete(key);

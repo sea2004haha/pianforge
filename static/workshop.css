@@ -401,3 +401,31 @@ a[data-saving] { opacity: .65; pointer-events: none; }
 .desktop-mode .pf-auto-export:not([hidden]) { display:block!important; margin:5px 0; font-size:12px; overflow-wrap:anywhere; color:#a9dfbe; }
 .desktop-mode .pf-auto-export.failed:not([hidden]) { color:#f5afb6; }
 .pf-batch-export [hidden], .pf-storage-card [hidden]{ display:none!important; }
+
+
+/* Desktop-only recycle bin and explicit MCP opt-in. */
+.desktop-mode .pf-manage-nav {display:flex!important; justify-content:flex-end; gap:8px; margin:-14px 0 12px; flex-wrap:wrap;}
+.pf-manage-nav button.active {border-color:#f2a065;color:#ffd7b4;background:rgba(238,150,85,.12);}
+.desktop-mode .pf-management-panel:not(.hidden) {display:block!important;}
+.desktop-mode .pf-trash-tools {display:flex!important; justify-content:space-between; align-items:center;gap:10px;flex-wrap:wrap;margin:8px 0 15px;}
+.pf-trash-tools span {font-size:12px;color:var(--muted,#b7abbf);}
+.desktop-mode .pf-trash-single {display:inline-flex!important;}
+.pf-danger {color:#ffb9bd;}
+.pf-danger:hover:not(:disabled) {color:#fff2f3;border-color:#e67f89;}
+.desktop-mode .pf-trash-result:not([hidden]) {display:block!important;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.15);padding:10px 14px;margin:0 0 12px;border-radius:10px;overflow-wrap:anywhere;}
+.pf-trash-result p {color:#ffb4ba;font-size:12px;line-height:1.5;margin:4px 0;}
+.pf-management-panel .ws-card {padding:20px;}
+.pf-trash-controls {display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;}
+.pf-trash-list {display:flex;flex-direction:column;gap:8px;}
+.pf-trash-item {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;align-items:center;padding:10px;border:1px solid rgba(255,255,255,.12);border-radius:8px;overflow-wrap:anywhere;}
+.pf-trash-item label {display:flex;gap:7px;align-items:center;grid-column:1;min-width:0;}
+.pf-trash-item label input {accent-color:#ed9a62;width:16px;height:16px;flex-shrink:0;}
+.pf-trash-item div {grid-column:1;font-size:12px;color:var(--muted,#b7abbf);}
+.pf-trash-item button {grid-column:2;grid-row:1 / span 2;}
+.pf-trash-empty {font-size:13px;color:var(--muted,#b7abbf);padding:16px 0;}
+.pf-mcp-status {margin:10px 0;font-weight:700;color:#f6cf9d;}
+.pf-mcp-status.enabled {color:#98dcb2;}
+.pf-mcp-steps {margin:16px 0;padding:14px;border:1px solid rgba(255,255,255,.12);border-radius:8px;}
+.pf-mcp-steps ol {padding-left:26px;line-height:1.65;font-size:13px;color:var(--muted,#b7abbf);}
+.pf-mcp-config {max-height:250px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;background:rgba(0,0,0,.20);border-radius:8px;font-size:12px;}
+.pf-management-panel [hidden] {display:none!important;}

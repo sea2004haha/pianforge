@@ -318,9 +318,10 @@ def test_service_background_import_and_delete(svc, tmp_path):
     # 删除只影响该条
     out = svc.delete_background(b["id"])
     assert out["deleted"] == b["id"]
-    assert len(svc.backgrounds) == 1 and svc.backgrounds[0]["id"] == r2["items"][0]["id"]
+    assert len(svc.backgrounds_view()) == 1 and svc.backgrounds_view()[0]["id"] == r2["items"][0]["id"]
+    assert len(svc.backgrounds) == 2 and Path(b["path"]).exists() and thumb.exists()
     with pytest.raises(HTTPException) as ei:
-        svc.delete_background("b_not_exist")
+        svc.delete_background("b_00000000")
     assert ei.value.status_code == 404
 
 
@@ -384,10 +385,15 @@ def test_service_job_validation_cartesian_and_batch_cap(svc, tmp_path, monkeypat
         svc.delete_job(job["id"])
     assert ei.value.status_code == 409
     svc._find_job(job["id"])["status"] = "done"
+    for it in svc._find_job(job["id"])["items"]:
+        it["status"] = "done"
+    svc._gen_running.clear()
     svc.jobs_dir.joinpath(job["id"]).mkdir(parents=True, exist_ok=True)
     (svc.jobs_dir / job["id"] / "job.json").write_text("{}", encoding="utf-8")
     assert svc.delete_job(job["id"])["deleted"] == job["id"]
-    assert not (svc.jobs_dir / job["id"]).exists()
+    assert (svc.jobs_dir / job["id"]).exists()
+    assert not svc.jobs_view()
+    assert svc.trash_view()["total"] == 1
     # 背景源文件丢失时创建任务被拦截
     Path(b1["path"]).unlink()
     with pytest.raises(HTTPException) as ei:

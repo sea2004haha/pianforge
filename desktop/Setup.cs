@@ -20,7 +20,7 @@ using Microsoft.Win32;
 internal static class SetupCore {
     internal const string ProductId = "PianForge.Desktop.Install.v1";
     internal const string MarkerFile = ".pianforge-install";
-    internal const string ReleaseVersion = "0.3.3";
+    internal const string ReleaseVersion = "0.3.4";
     internal const string PythonUrl = "https://www.python.org/ftp/python/3.13.12/python-3.13.12-amd64.exe";
     internal const string PythonSha = "96159fcb523ae404b707186a75b4104ee23851e476a5e838e14584cf1e03f981";
     internal const string WebViewUrl = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
@@ -90,7 +90,7 @@ internal static class SetupCore {
         return stream;
     }
     internal static void RequirePayloadFiles(ICollection<string> list) {
-        foreach(string required in new[]{"app/PianForge.exe","app/server.py","app/pianforge_env.py","app/requirements.txt","app/static/index.html","app/scripts/desktop_prepare.py","app/scripts/ocr_resources.py","app/licenses/INSTALLATION.md","app/WebView2Loader.dll","app/Microsoft.Web.WebView2.WinForms.dll","app/Microsoft.Web.WebView2.Core.dll","app/engine/composite.py","app/engine/workshop_paths.py","app/engine/output_export.py","app/licenses/OCR-models-LICENSE.txt","app/licenses/OCR-models-NOTICE.md"})
+        foreach(string required in new[]{"app/PianForge.exe","app/server.py","app/pianforge_env.py","app/requirements.txt","app/static/index.html","app/scripts/desktop_prepare.py","app/scripts/ocr_resources.py","app/licenses/INSTALLATION.md","app/WebView2Loader.dll","app/Microsoft.Web.WebView2.WinForms.dll","app/Microsoft.Web.WebView2.Core.dll","app/engine/composite.py","app/engine/workshop_paths.py","app/engine/output_export.py","app/engine/mcp_api.py","app/scripts/mcp_server.py","app/licenses/OCR-models-LICENSE.txt","app/licenses/OCR-models-NOTICE.md"})
             if(!list.Contains(required))throw new InvalidDataException("缺少必需安装文件："+required);
     }
     static readonly string[] OcrNames={"PP-OCRv5_mobile_det","PP-OCRv5_mobile_rec"};
